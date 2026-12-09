@@ -20,7 +20,6 @@ import cats.effect.{IO, IOApp, Ref}
 import fs2.concurrent.Topic
 import io.circe.Json
 import cats.syntax.all.*
-import io.circe.syntax.*
 import mcp4s.protocol.*
 import mcp4s.protocol.Codecs.given
 import mcp4s.schema.Schema
