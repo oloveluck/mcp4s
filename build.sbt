@@ -384,11 +384,15 @@ conformanceNext := {
       sys.error(s"Conformance failed: ${args.take(2).mkString(" ")}")
   }
 
-  // The client is started once per scenario, so run it straight from the classpath.
+  // The client is started once per scenario, so run it straight from the classpath. The suite
+  // starts every scenario at once, so on a two-core CI runner dozens of JVMs share the CPU:
+  // start them lean (C1 only, serial GC) and give each scenario more than the default 30s.
   val classpath =
     (examples / Runtime / fullClasspath).value.files.mkString(java.io.File.pathSeparator)
   val javaBin = javaHome.value.map(h => (h / "bin" / "java").getAbsolutePath).getOrElse("java")
-  val client  = s"$javaBin -cp $classpath mcp4s.examples.ConformanceClient"
+  val client  =
+    s"$javaBin -XX:TieredStopAtLevel=1 -XX:+UseSerialGC -cp $classpath mcp4s.examples.ConformanceClient"
+  val clientTimeout = Seq("--timeout", "120000")
 
   val service = bgJobService.value
   val handle  = (examples / Compile / bgRunMain).toTask(" mcp4s.examples.ConformanceServer").value
@@ -404,7 +408,15 @@ conformanceNext := {
     service.stop(handle)
   }
   if (sides("client")) {
-    run(Seq("client", "--command", client, "--requirements", "2026-07-28") ++ baseline)
+    run(
+      Seq(
+        "client",
+        "--command",
+        client,
+        "--requirements",
+        "2026-07-28"
+      ) ++ clientTimeout ++ baseline
+    )
     run(
       Seq(
         "client",
@@ -414,7 +426,7 @@ conformanceNext := {
         "all",
         "--spec-version",
         "2025-11-25"
-      ) ++ baseline
+      ) ++ clientTimeout ++ baseline
     )
   }
   log.info("Conformance (2026-07-28 suite) passed.")
