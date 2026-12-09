@@ -39,6 +39,10 @@ val review = Tool.from[ReviewArgs].withDescription("Review a file and apply sugg
   }
 ```
 
+On a 2026-07-28 connection there is no server-to-client request: each of these calls ends the
+round with an `input_required` result, and the handler runs again once the client has answered.
+See [Protocol versions](protocol-versions.md).
+
 Each capability is gated on what the *client* declared during the handshake. `ctx.sampling`
 against a client with no sampling handler fails with `McpError.SamplingNotSupported` instead of
 hanging; `ctx.sampling.supportsSampling` lets you branch first. Log lines below the level the

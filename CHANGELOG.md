@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.4.0 - Unreleased
+
+mcp4s now speaks **MCP 2026-07-28**, the stateless revision, as well as 2025-11-25. Both live on
+the same server endpoint and in the same client. See the new
+[Protocol versions](docs/content/concepts/protocol-versions.md) page.
+
+### Added
+
+- **Stateless server (2026-07-28).** Requests that carry the request `_meta` (protocol version,
+  client capabilities, client info) are answered without a session, on HTTP, stdio and
+  WebSocket. `server/discover`, `subscriptions/listen` (filtered by list kind and resource URI,
+  acknowledged first, tagged with the subscription id), `resultType` on every result,
+  `serverInfo` in result `_meta`, and cache hints (`ttlMs`, `cacheScope`) on list and read
+  results. Removed methods (`initialize`, `ping`, `logging/setLevel`, `resources/subscribe`,
+  `resources/unsubscribe`) get `-32601`, and logs are sent only when a request asks for them.
+  Configure with `HttpConfig.stateless` / `StdioConfig.stateless` / `WebSocketConfig.stateless`
+  (`StatelessConfig`).
+- **Multi round-trip requests (SEP-2322).** On a stateless request, `ctx.sampling`,
+  `ctx.elicitation` and the new `ctx.listRoots` end the round with an `input_required` result,
+  and the handler runs again with the client's answers. `ctx.inputs(Map(key -> InputRequest))`
+  asks for several at once. The answers travel in a `requestState` token signed with HMAC-SHA-256
+  and bound to the call; set `StatelessConfig.requestStateKey` so every instance behind a load
+  balancer shares the key. Inputs the client did not declare a capability for fail with
+  `-32021`, and malformed answers are asked for again. Prompts get a context too:
+  `Prompt(...).handleWith`, `Prompts.getWithContext`, `Server.getPromptWithContext`.
+- **Standard and custom HTTP headers (SEP-2243).** The server checks `Mcp-Method`, `Mcp-Name`,
+  `MCP-Protocol-Version` against the body and `Mcp-Param-*` against tool arguments annotated
+  with `x-mcp-header` (Base64 sentinel values included). Mismatches are `400` with `-32020`.
+  `McpHeaders` holds the encoding and validation rules.
+- **Stateless client.** `ProtocolPreference` on every client transport config: `Auto` (default)
+  probes with `server/discover` and falls back to `initialize`; `Legacy` and `Stateless(version)`
+  pin an era. Stateless connections send the request `_meta` on every request. They answer
+  `input_required` rounds with the client's sampling, elicitation and roots handlers, and retry
+  once with a mutual version on `-32022`. `McpConnection.listen(filter)` streams
+  `subscriptions/listen` notifications; `isStateless` reports the era. Over HTTP the client sends
+  `Mcp-Method`, `Mcp-Name` and `Mcp-Param-*`, and drops tools whose `x-mcp-header` annotations
+  are invalid.
+- `Server.listChanges` (`ListChange.Tools` / `Prompts` / `Resources`) feeds list-changed
+  notifications to sessions and listen streams alike.
+- New protocol types: `RequestMeta`, `ResultType`, `InputRequest`, `InputRequiredResult`,
+  `DiscoverResult`, `SubscriptionFilter`, `CacheHints`, `CacheScope`, `McpMeta`, and the error
+  codes `HeaderMismatch` (-32020), `MissingRequiredClientCapability` (-32021) and
+  `UnsupportedProtocolVersion` (-32022). Capabilities gain `extensions`.
+- **Conformance for 2026-07-28.** `sbt conformanceNext` runs the pre-release suite
+  (0.2.0-alpha.12, pinned in `conformance-next/`) against the example server and the new
+  `ConformanceClient`, in CI too. Every server and client scenario passes except the tasks
+  extension and the OAuth client flows, listed in `conformance-next/baseline.yml`.
+
+### Changed
+
+- **The client discovers the protocol era by default.** Against a server that offers 2026-07-28,
+  connections are now stateless. Tasks, `subscribeResource` and the session's notification
+  stream need a session: set `protocol = ProtocolPreference.Legacy` to keep the 0.3 behaviour.
+- `McpVersion.Current` is replaced by `McpVersion.Latest` (`2026-07-28`) and
+  `McpVersion.LatestLegacy` (`2025-11-25`, the version `initialize` negotiates);
+  `McpVersion.Modern` / `Legacy` / `isModern` / `isLegacy` classify versions.
+- **An unknown tool is `-32602`** (invalid params), as both revisions specify, instead of
+  `-32601`. A missing resource now carries `data.uri`.
+- `JsonSchema` and `JsonSchemaProperty` keep keywords mcp4s does not model (`allOf`, `if`/`then`/`else`,
+  `$anchor`, `x-mcp-header`, ...) in `extra`, so schemas round-trip unchanged (SEP-2106). A
+  missing `type` no longer fails decoding.
+- `ToolContext` gains `listRoots`, `inputs` and `clientCapabilities`; `ToolContext.apply` takes
+  the roots request and the client capabilities. `McpChannel` gains `toolsListed`.
+
+### Fixed
+
+- An HTTP reply that completed at the same moment as its first notification could be sent as
+  bare JSON, dropping the notification; it now follows the notifications on the stream.
+- The HTTP client sends `Last-Event-ID` when it reopens a stream.
+
 ## 0.3.1 - 2026-11-16
 
 > Although numbered as a patch, this release removes and reshapes some public API (see **Changed**

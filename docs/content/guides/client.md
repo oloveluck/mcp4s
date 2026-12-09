@@ -31,8 +31,10 @@ val configured = client.http(
 )
 ```
 
-The connection is a `Resource`: acquiring it connects and runs `initialize`, releasing it ends
-the session (over HTTP, with a `DELETE`). URLs are the full endpoint, path included. The
+The connection is a `Resource`: acquiring it connects, releasing it ends the session (over
+HTTP, with a `DELETE`). By default the client asks the server with `server/discover` whether it
+speaks the stateless revision (2026-07-28). If not, the client runs `initialize`. Set `protocol`
+on the transport config to pin one era; see [Protocol versions](../concepts/protocol-versions.md). URLs are the full endpoint, path included. The
 no-`Client` `http` and the `webSocket` verbs are JVM-only; on JS and Native pass a platform
 `Client[F]`. Tracing is off unless a `given Tracer[IO]` is in scope.
 
@@ -80,11 +82,14 @@ overHttp.use(conn => conn.call(add)(AddArgs(1, 2)))   // IO[AddResult]
 
 Progress is a per-call callback (above). Everything else the server pushes outside a request
 arrives through the notification handler as a `ServerNotification`: resource updates, list
-changes, log messages, task status. Sampling and elicitation are requests the server makes and
+changes, log messages, task status. A stateless connection has no session to push on: open
+`conn.listen(filter)` for the changes you want, and the stream carries them for as long as you
+consume it. Sampling and elicitation are requests the server makes and
 your handlers answer. See [Server-to-client traffic](../concepts/server-to-client.md).
 
 ## Tasks
 
+Tasks need a session (`ProtocolPreference.Legacy`, or a server without 2026-07-28).
 `conn.callToolTask(name, args)` starts a task-augmented call and returns the task; `getTask`,
 `taskResult`, `cancelTask` and `listTasks` manage it. `conn.supportsToolTasks` tells you whether
 the server accepts them.
