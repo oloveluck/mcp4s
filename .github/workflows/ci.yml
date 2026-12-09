@@ -225,6 +225,9 @@ jobs:
       - name: Run MCP conformance suite
         run: sbt '++ ${{ matrix.scala }}' conformance
 
+      - name: Run MCP conformance suite for protocol 2026-07-28
+        run: sbt '++ ${{ matrix.scala }}' conformanceNext
+
   validate-steward:
     name: Validate Steward Config
     strategy:

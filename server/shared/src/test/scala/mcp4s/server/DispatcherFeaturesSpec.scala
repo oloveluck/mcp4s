@@ -75,7 +75,7 @@ class DispatcherFeaturesSpec extends CatsEffectSuite:
       .withInstructions("Be nice")
       .toServer
 
-  def initParams(version: String = McpVersion.Current): Json = Json.obj(
+  def initParams(version: String = McpVersion.LatestLegacy): Json = Json.obj(
     "protocolVersion" -> Json.fromString(version),
     "capabilities"    -> Json.obj(),
     "clientInfo"      -> Json.obj("name" -> "t".asJson, "version" -> "1".asJson)
@@ -95,7 +95,9 @@ class DispatcherFeaturesSpec extends CatsEffectSuite:
       case JsonRpcErrorResponse(_, e) => IO.pure(e.code)
       case other                      => IO.raiseError(new Exception(s"expected error, got $other"))
 
-  def initialized(version: String = McpVersion.Current): IO[(Dispatcher[IO], Deferred[IO, Unit])] =
+  def initialized(
+      version: String = McpVersion.LatestLegacy
+  ): IO[(Dispatcher[IO], Deferred[IO, Unit])] =
     for
       started <- Deferred[IO, Unit]
       d       <- Dispatcher[IO](server(started))
@@ -116,7 +118,7 @@ class DispatcherFeaturesSpec extends CatsEffectSuite:
       d       <- Dispatcher[IO](server(started))
       json    <- result(d, McpMethod.Initialize, initParams("1999-01-01"))
     yield
-      assertEquals(json.hcursor.get[String]("protocolVersion"), Right(McpVersion.Current))
+      assertEquals(json.hcursor.get[String]("protocolVersion"), Right(McpVersion.LatestLegacy))
       assertEquals(json.hcursor.get[String]("instructions"), Right("Be nice"))
   }
 

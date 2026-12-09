@@ -20,15 +20,29 @@ import io.circe.{Encoder, Json}
 import io.circe.syntax.*
 import scodec.bits.ByteVector
 
-/** MCP Protocol version Spec ref:
-  * https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle
+/** MCP protocol versions.
+  *
+  * Revisions from 2026-07-28 on are "modern": stateless, with the version and client capabilities
+  * carried in every request's `_meta`. Earlier revisions are "legacy": a session opened with an
+  * `initialize` handshake. mcp4s is dual-era: it speaks both.
+  *
+  * Spec ref: https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning
   */
 object McpVersion:
-  /** Current MCP protocol version */
-  val Current: String = "2025-11-25"
+  /** The newest revision mcp4s implements. */
+  val Latest: String = "2026-07-28"
+
+  /** The newest handshake-based revision; what `initialize` negotiates by default. */
+  val LatestLegacy: String = "2025-11-25"
+
+  /** Stateless revisions, newest first. */
+  val Modern: List[String] = List(Latest)
+
+  /** Handshake-based revisions, newest first. */
+  val Legacy: List[String] = List(LatestLegacy, "2025-06-18", "2025-03-26", "2024-11-05")
 
   /** Every protocol revision this implementation can speak, newest first. */
-  val Supported: List[String] = List(Current, "2025-06-18", "2025-03-26", "2024-11-05")
+  val Supported: List[String] = Modern ++ Legacy
 
   /** Version a Streamable HTTP server assumes when a request carries no `MCP-Protocol-Version`
     * header (per spec, for backwards compatibility).
@@ -37,11 +51,15 @@ object McpVersion:
 
   def isSupported(version: String): Boolean = Supported.contains(version)
 
-  /** Version negotiation per the lifecycle spec: a server echoes the requested version when it
-    * supports it and otherwise answers with the latest version it does support.
+  def isModern(version: String): Boolean = Modern.contains(version)
+
+  def isLegacy(version: String): Boolean = Legacy.contains(version)
+
+  /** Version negotiation for the legacy `initialize` handshake: a server echoes the requested
+    * version when it supports it and otherwise answers with the latest handshake-based version.
     */
   def negotiate(requested: String): String =
-    if isSupported(requested) then requested else Current
+    if isLegacy(requested) then requested else LatestLegacy
 
 // === Common Types ===
 
@@ -144,7 +162,9 @@ final case class ServerCapabilities(
     logging: Option[LoggingCapability] = None,
     completions: Option[CompletionsCapability] = None,
     tasks: Option[ServerTasksCapability] = None,
-    experimental: Option[Json] = None
+    experimental: Option[Json] = None,
+    /** Optional extensions, keyed by identifier (2026-07-28). */
+    extensions: Option[Map[String, Json]] = None
 )
 
 object ServerCapabilities:
@@ -191,7 +211,9 @@ final case class ClientCapabilities(
     sampling: Option[SamplingCapability] = None,
     elicitation: Option[ElicitationCapability] = None,
     tasks: Option[ClientTasksCapability] = None,
-    experimental: Option[Json] = None
+    experimental: Option[Json] = None,
+    /** Optional extensions, keyed by identifier (2026-07-28). */
+    extensions: Option[Map[String, Json]] = None
 )
 
 final case class RootsCapability(
@@ -210,6 +232,11 @@ final case class SamplingCapability(
   *
   * `additionalProperties` is raw JSON because JSON Schema allows either a boolean (`false` closes
   * the object) or a schema; `$defs` holds reusable definitions referenced via `$ref`.
+  *
+  * Keywords without a field of their own (`allOf`, `if`/`then`/`else`, `$anchor`, `x-mcp-header`,
+  * `minimum`, ...) are kept in `extra` and written back unchanged, so a schema received from a peer
+  * round-trips verbatim. An `outputSchema` may omit `type`; it is then decoded as `""` and omitted
+  * again on output.
   */
 final case class JsonSchema(
     `type`: String,
@@ -221,7 +248,9 @@ final case class JsonSchema(
     oneOf: Option[List[Json]] = None,
     items: Option[JsonSchemaProperty] = None,
     additionalProperties: Option[Json] = None,
-    `$defs`: Option[Map[String, Json]] = None
+    `$defs`: Option[Map[String, Json]] = None,
+    /** Any other keywords, preserved verbatim. */
+    extra: Map[String, Json] = Map.empty
 )
 
 final case class JsonSchemaProperty(
@@ -241,7 +270,9 @@ final case class JsonSchemaProperty(
     required: Option[List[String]] = None,
     additionalProperties: Option[Json] = None,
     /** Reference to a definition, e.g. `#/$defs/address`. */
-    `$ref`: Option[String] = None
+    `$ref`: Option[String] = None,
+    /** Any other keywords (`x-mcp-header`, `minimum`, `format`, ...), preserved verbatim. */
+    extra: Map[String, Json] = Map.empty
 )
 
 object JsonSchemaProperty:
@@ -859,3 +890,8 @@ object McpMethod:
   // Utilities
   val Cancelled: String = "notifications/cancelled"
   val Progress: String  = "notifications/progress"
+
+  // Stateless protocol (2026-07-28)
+  val ServerDiscover: String            = "server/discover"
+  val SubscriptionsListen: String       = "subscriptions/listen"
+  val SubscriptionsAcknowledged: String = "notifications/subscriptions/acknowledged"

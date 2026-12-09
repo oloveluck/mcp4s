@@ -47,7 +47,8 @@ final case class WebSocketConfig(
     /** Maximum queue size for outgoing messages (bounded queue with backpressure) */
     maxQueueSize: Int = 1000,
     /** Request timeout for pending server-to-client operations (e.g. sampling) */
-    requestTimeout: FiniteDuration = 5.minutes
+    requestTimeout: FiniteDuration = 5.minutes,
+    stateless: StatelessConfig = StatelessConfig.default
 )
 
 object WebSocketConfig:
@@ -132,15 +133,20 @@ object WebSocketTransport:
         // own fiber so the receive pipe stays free (a tool may await a sampling/elicitation round
         // trip whose answer is a later frame), and a handler still running when the socket closes
         // is cancelled rather than leaked.
+        val connection = for
+          supervisor <- Supervisor[F]
+          handler    <- StatelessHandler[F](server, config.stateless)(using Async[F], tracer)
+          modern     <- CatsResource.make(ModernRouter[F](handler))(_.close)
+        yield (supervisor, modern)
         val receive: Pipe[F, WebSocketFrame, Unit] = in =>
           Stream
-            .resource(Supervisor[F])
-            .flatMap { supervisor =>
+            .resource(connection)
+            .flatMap { (supervisor, modern) =>
               in.evalMap {
                 case WebSocketFrame.Text(text, _) =>
                   tracer
                     .span("ws.message.receive")
-                    .surround(handleText(session, text, send, supervisor))
+                    .surround(handleText(session, modern, text, send, supervisor))
                 case WebSocketFrame.Ping(data) => outQueue.offer(WebSocketFrame.Pong(data))
                 case _                         => Async[F].unit
               }
@@ -152,12 +158,16 @@ object WebSocketTransport:
 
   private def handleText[F[_]: Async](
       session: ServerSession[F],
+      modern: ModernRouter[F],
       text: String,
       send: JsonRpcMessage => F[Unit],
       supervisor: Supervisor[F]
   ): F[Unit] =
     decode[JsonRpcMessage](text) match
       case Right(message) =>
-        supervisor.supervise(session.handle(message).flatMap(_.traverse_(send))).void
+        val legacy = session.handle(message).flatMap(_.traverse_(send))
+        supervisor
+          .supervise(modern.route(message, send).flatMap(_.fold(legacy)(Async[F].pure)))
+          .void
       case Left(err) =>
         send(JsonRpcErrorResponse(RequestId.NullId, JsonRpcError.parseError(err.getMessage)))

@@ -62,14 +62,18 @@ class NetworkIntegrationSpec extends CatsEffectSuite:
 
   def httpConnection(
       client: McpClient[IO],
-      port: Int
+      port: Int,
+      protocol: ProtocolPreference = ProtocolPreference.default
   ): Resource[IO, McpConnection[IO]] =
     EmberClientBuilder
       .default[IO]
       .build
       .flatMap: httpClient =>
-        HttpClientTransport
-          .connect[IO](client, HttpTransportConfig(s"http://localhost:$port/mcp"), httpClient)
+        HttpClientTransport.connect[IO](
+          client,
+          HttpTransportConfig(s"http://localhost:$port/mcp", protocol = protocol),
+          httpClient
+        )
 
   /** HTTP connection with http4s Retry middleware for high-load tests */
   def resilientHttpConnection(
@@ -551,7 +555,9 @@ class NetworkIntegrationSpec extends CatsEffectSuite:
   test("Performance: counting server tracks all calls accurately") {
     TestServers.counting[IO](simpleServer).flatMap { case (countingServer, getCounts) =>
       httpServerResource(countingServer).use: server =>
-        httpConnection(simpleClient, server.address.getPort).use: conn =>
+        // Pinned to a session: on 2026-07-28 the transport also lists tools to check the
+        // Mcp-Param headers of each tools/call, which this count would include.
+        httpConnection(simpleClient, server.address.getPort, ProtocolPreference.Legacy).use: conn =>
           for
             _      <- conn.listAllTools
             _      <- conn.listAllTools

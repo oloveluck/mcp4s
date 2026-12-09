@@ -29,10 +29,10 @@ class McpErrorSpec extends FunSuite:
 
   // === toJsonRpcError Conversion Tests ===
 
-  test("ToolNotFound converts to MethodNotFound error code") {
+  test("ToolNotFound converts to InvalidParams error code (spec: unknown tool is -32602)") {
     val mcpErr = McpError.ToolNotFound("calculate")
     val rpcErr = McpError.toJsonRpcError(mcpErr)
-    assertEquals(rpcErr.code, JsonRpcErrorCode.MethodNotFound)
+    assertEquals(rpcErr.code, JsonRpcErrorCode.InvalidParams)
   }
 
   test("ResourceNotFound converts to InvalidParams error code") {

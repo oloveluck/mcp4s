@@ -43,6 +43,16 @@ trait Prompts[F[_]]:
   /** Get a prompt by name, returning None if not handled */
   def get(name: String, arguments: Map[String, String]): OptionT[F, GetPromptResult]
 
+  /** Get a prompt by name with a request context (for handlers that ask the client for input).
+    * Routes without context-aware handlers ignore it.
+    */
+  def getWithContext(
+      name: String,
+      arguments: Map[String, String],
+      @scala.annotation.unused context: ToolContext[F]
+  ): OptionT[F, GetPromptResult] =
+    get(name, arguments)
+
   /** True when no prompts are registered. Used to derive server capabilities. */
   def isEmpty: Boolean = false
 
@@ -60,10 +70,14 @@ trait Prompts[F[_]]:
   /** Name-indexed handlers when statically known; `None` for dynamic implementations. Lets
     * [[Prompts.combine]] dispatch by Map lookup instead of scanning the composition chain.
     */
-  private[server] def handlers: Option[Map[String, Map[String, String] => F[GetPromptResult]]] =
+  private[server] def handlers: Option[Map[String, Prompts.Handler[F]]] =
     None
 
 object Prompts:
+
+  /** A prompt handler with access to the request context. */
+  private[server] type Handler[F[_]] =
+    (Map[String, String], Option[ToolContext[F]]) => F[GetPromptResult]
 
   def empty[F[_]: Applicative]: Prompts[F] =
     new Prompts[F]:
@@ -94,8 +108,19 @@ object Prompts:
 
       def get(name: String, arguments: Map[String, String]): OptionT[F, GetPromptResult] =
         handlers match
-          case Some(table) => OptionT(table.get(name).traverse(h => h(arguments)))
+          case Some(table) => OptionT(table.get(name).traverse(h => h(arguments, None)))
           case None        => x.get(name, arguments).orElse(y.get(name, arguments))
+
+      override def getWithContext(
+          name: String,
+          arguments: Map[String, String],
+          context: ToolContext[F]
+      ): OptionT[F, GetPromptResult] =
+        handlers match
+          case Some(table) => OptionT(table.get(name).traverse(h => h(arguments, Some(context))))
+          case None        =>
+            x.getWithContext(name, arguments, context)
+              .orElse(y.getWithContext(name, arguments, context))
 
       override def complete(
           name: String,
@@ -125,7 +150,9 @@ private[server] object McpPrompt:
     val prompt = Prompt(name, Some(description), arguments)
     new Prompts[F]:
       def list: F[List[Prompt]]             = Applicative[F].pure(List(prompt))
-      override private[server] val handlers = Some(Map(name -> handler))
+      override private[server] val handlers =
+        val h: Prompts.Handler[F] = (args, _) => handler(args)
+        Some(Map(name -> h))
       def get(promptName: String, args: Map[String, String]): OptionT[F, GetPromptResult] =
         if promptName == name then OptionT.liftF(handler(args))
         else OptionT.none[F, GetPromptResult]

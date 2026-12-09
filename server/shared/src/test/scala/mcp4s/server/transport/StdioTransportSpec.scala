@@ -87,7 +87,7 @@ class StdioTransportSpec extends CatsEffectSuite:
     McpMethod.Initialize,
     Some(
       InitializeParams(
-        McpVersion.Current,
+        McpVersion.LatestLegacy,
         ClientCapabilities(sampling = Some(SamplingCapability())),
         ClientInfo("test", "1")
       ).asJson

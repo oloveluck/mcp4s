@@ -423,7 +423,7 @@ class McpConnectionSpec extends CatsEffectSuite:
     for
       idGen <- cats.effect.Ref.of[IO, Long](0L)
       conn  <- McpConnection[IO](
-        InitializeResult(McpVersion.Current, testServerCapabilities, testServerInfo),
+        InitializeResult(McpVersion.LatestLegacy, testServerCapabilities, testServerInfo),
         idGen.updateAndGet(_ + 1).map(RequestId.NumberId(_)),
         handler,
         _ => IO.unit,

@@ -68,7 +68,7 @@ class ResourceTemplateBench:
         McpMethod.Initialize,
         Some(
           InitializeParams(
-            McpVersion.Current,
+            McpVersion.LatestLegacy,
             ClientCapabilities(),
             ClientInfo("bench", "1.0.0")
           ).asJson
