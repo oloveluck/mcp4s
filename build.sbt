@@ -49,7 +49,11 @@ ThisBuild / githubWorkflowAddedJobs += WorkflowJob(
       name = Some("Setup Node.js"),
       params = Map("node-version" -> "22")
     ),
-    WorkflowStep.Sbt(List("conformance"), name = Some("Run MCP conformance suite"))
+    WorkflowStep.Sbt(List("conformance"), name = Some("Run MCP conformance suite")),
+    WorkflowStep.Sbt(
+      List("conformanceNext"),
+      name = Some("Run MCP conformance suite for protocol 2026-07-28")
+    )
   )
 )
 
@@ -258,6 +262,14 @@ lazy val docs = project
 //   sbt "conformance --suite all"            run all scenarios (incl. pending)
 //   sbt "conformance --url http://h:p/mcp"   target a different server URL
 //   sbt conformanceList                      list available scenarios
+//
+// Protocol 2026-07-28 is covered by the pre-release suite (0.2.0 alphas are on npm
+// only), pinned in conformance-next/package.json with its expected failures in
+// conformance-next/baseline.yml:
+//
+//   sbt conformanceNext          server and client suites for 2026-07-28, plus the
+//                                suite's 2025-11-25 scenarios against the same builds
+//   sbt "conformanceNext server" only the server side ("client" for the client side)
 // =============================================================================
 
 lazy val conformance = inputKey[Unit](
@@ -340,4 +352,70 @@ conformance := {
     log.info("Stopping ConformanceServer...")
     service.stop(handle)
   }
+}
+
+lazy val conformanceNext = inputKey[Unit](
+  "Run the pre-release MCP conformance suite (protocol 2026-07-28) against the examples server and client."
+)
+
+def ensureConformanceNextDeps(base: File, log: sbt.util.Logger): File = {
+  val dir = base / "conformance-next"
+  if (!(dir / "node_modules").exists()) {
+    log.info("Installing the pre-release conformance suite (npm ci)...")
+    if ((sys.process.Process(Seq("npm", "ci"), dir) ! log) != 0)
+      sys.error("npm ci failed in conformance-next/")
+  }
+  dir
+}
+
+conformanceNext := {
+  val parsed   = complete.DefaultParsers.spaceDelimited("<arg>").parsed
+  val log      = streams.value.log
+  val base     = (ThisBuild / baseDirectory).value
+  val dir      = ensureConformanceNextDeps(base, log)
+  val baseline = Seq("--expected-failures", (dir / "baseline.yml").getAbsolutePath)
+  val sides    = if (parsed.isEmpty) Set("server", "client") else parsed.toSet
+  val runner   = Seq("npx", "conformance")
+
+  def run(args: Seq[String]): Unit = {
+    val cmd = runner ++ args
+    log.info(s"Running: ${cmd.mkString(" ")}")
+    if ((sys.process.Process(cmd, dir) ! log) != 0)
+      sys.error(s"Conformance failed: ${args.take(2).mkString(" ")}")
+  }
+
+  // The client is started once per scenario, so run it straight from the classpath.
+  val classpath =
+    (examples / Runtime / fullClasspath).value.files.mkString(java.io.File.pathSeparator)
+  val javaBin = javaHome.value.map(h => (h / "bin" / "java").getAbsolutePath).getOrElse("java")
+  val client  = s"$javaBin -cp $classpath mcp4s.examples.ConformanceClient"
+
+  val service = bgJobService.value
+  val handle  = (examples / Compile / bgRunMain).toTask(" mcp4s.examples.ConformanceServer").value
+  try
+    if (sides("server")) {
+      val url = "http://localhost:3000/mcp"
+      waitForHealth("http://localhost:3000/health", log, timeoutSeconds = 60)
+      run(Seq("server", "--url", url, "--requirements", "2026-07-28") ++ baseline)
+      run(Seq("server", "--url", url, "--spec-version", "2025-11-25") ++ baseline)
+    }
+  finally {
+    log.info("Stopping ConformanceServer...")
+    service.stop(handle)
+  }
+  if (sides("client")) {
+    run(Seq("client", "--command", client, "--requirements", "2026-07-28") ++ baseline)
+    run(
+      Seq(
+        "client",
+        "--command",
+        client,
+        "--suite",
+        "all",
+        "--spec-version",
+        "2025-11-25"
+      ) ++ baseline
+    )
+  }
+  log.info("Conformance (2026-07-28 suite) passed.")
 }
