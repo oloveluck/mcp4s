@@ -263,7 +263,7 @@ object McpConnection:
   ): F[McpConnection[F]] =
     Ref.of[F, Map[RequestId, ProgressParams => F[Unit]]](Map.empty).flatMap { handlers =>
       apply(
-        InitializeResult(McpVersion.Current, serverCapabilities, serverInfo),
+        InitializeResult(McpVersion.LatestLegacy, serverCapabilities, serverInfo),
         nextId,
         sendRequest,
         sendNotification,

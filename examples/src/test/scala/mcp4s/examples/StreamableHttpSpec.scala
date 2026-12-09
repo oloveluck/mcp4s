@@ -66,7 +66,8 @@ class StreamableHttpSpec extends CatsEffectSuite:
 
   val initBody: Json = jsonRpc(
     McpMethod.Initialize,
-    params = InitializeParams(McpVersion.Current, ClientCapabilities(), ClientInfo("t", "1")).asJson
+    params =
+      InitializeParams(McpVersion.LatestLegacy, ClientCapabilities(), ClientInfo("t", "1")).asJson
   )
 
   def post(

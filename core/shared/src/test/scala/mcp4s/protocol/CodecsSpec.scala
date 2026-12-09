@@ -169,12 +169,12 @@ class CodecsSpec extends FunSuite:
 
   test("InitializeResult encodes correctly") {
     val result = InitializeResult(
-      protocolVersion = McpVersion.Current,
+      protocolVersion = McpVersion.LatestLegacy,
       capabilities = ServerCapabilities.withTools,
       serverInfo = ServerInfo("test", "1.0")
     )
     val json = result.asJson
-    assertEquals(json.hcursor.get[String]("protocolVersion"), Right(McpVersion.Current))
+    assertEquals(json.hcursor.get[String]("protocolVersion"), Right(McpVersion.LatestLegacy))
     assert(json.hcursor.downField("capabilities").downField("tools").succeeded)
   }
 

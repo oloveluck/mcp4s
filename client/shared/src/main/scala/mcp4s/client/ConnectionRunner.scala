@@ -128,7 +128,7 @@ private[client] object ConnectionRunner:
         McpMethod.Initialize,
         Some(
           InitializeParams(
-            protocolVersion = McpVersion.Current,
+            protocolVersion = McpVersion.LatestLegacy,
             capabilities = client.capabilities,
             clientInfo = client.info
           ).asJson

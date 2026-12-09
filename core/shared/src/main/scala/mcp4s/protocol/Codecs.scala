@@ -204,11 +204,77 @@ object Codecs:
 
   // === JSON Schema ===
 
-  given Encoder[JsonSchemaProperty] = derivedEncoder[JsonSchemaProperty]
-  given Decoder[JsonSchemaProperty] = deriveDecoder
+  // Schemas keep keywords they have no field for in `extra` (see JsonSchema).
 
-  given Encoder[JsonSchema] = derivedEncoder[JsonSchema]
-  given Decoder[JsonSchema] = deriveDecoder
+  private val ExtraField = "extra"
+
+  private def withExtra[A](known: Set[String], extra: A => Map[String, Json])(
+      enc: Encoder[A]
+  ): Encoder[A] =
+    Encoder.instance { a =>
+      val typed = enc(a).dropNullValues.asObject.getOrElse(JsonObject.empty).remove(ExtraField)
+      Json.fromJsonObject(
+        extra(a).foldLeft(typed)((obj, kv) => if known(kv._1) then obj else obj.add(kv._1, kv._2))
+      )
+    }
+
+  private def collectExtra[A](known: Set[String], prepare: JsonObject => JsonObject = identity)(
+      dec: Decoder[A]
+  ): Decoder[A] =
+    Decoder.instance { c =>
+      c.focus.flatMap(_.asObject) match
+        case Some(obj) =>
+          val extra = obj.filterKeys(k => !known(k))
+          dec.decodeJson(
+            Json.fromJsonObject(prepare(obj).add(ExtraField, Json.fromJsonObject(extra)))
+          )
+        case None => dec(c)
+    }
+
+  private val SchemaPropertyKeys: Set[String] = Set(
+    "type",
+    "description",
+    "enum",
+    "default",
+    "oneOf",
+    "enumNames",
+    "items",
+    "anyOf",
+    "properties",
+    "required",
+    "additionalProperties",
+    "$ref"
+  )
+
+  private val SchemaKeys: Set[String] = Set(
+    "type",
+    "properties",
+    "required",
+    "$schema",
+    "description",
+    "enum",
+    "oneOf",
+    "items",
+    "additionalProperties",
+    "$defs"
+  )
+
+  given Encoder[JsonSchemaProperty] =
+    withExtra[JsonSchemaProperty](SchemaPropertyKeys, _.extra)(deriveEncoder[JsonSchemaProperty])
+  given Decoder[JsonSchemaProperty] =
+    collectExtra[JsonSchemaProperty](SchemaPropertyKeys)(deriveDecoder[JsonSchemaProperty])
+
+  given Encoder[JsonSchema] =
+    withExtra[JsonSchema](SchemaKeys, _.extra)(
+      deriveEncoder[JsonSchema].mapJsonObject(o =>
+        if o("type").contains(Json.fromString("")) then o.remove("type") else o
+      )
+    )
+  given Decoder[JsonSchema] =
+    collectExtra[JsonSchema](
+      SchemaKeys,
+      obj => if obj.contains("type") then obj else obj.add("type", Json.fromString(""))
+    )(deriveDecoder[JsonSchema])
 
   // === Tools ===
 
@@ -773,3 +839,92 @@ object Codecs:
       elicitationId <- cursor.get[String]("elicitationId")
       result        <- cursor.get[ElicitResult]("result")
     yield ElicitationCompleteParams(elicitationId, result)
+
+  // === Stateless protocol (2026-07-28) ===
+
+  given Encoder[ResultType] = Encoder.encodeString.contramap(ResultType.wire)
+  given Decoder[ResultType] = Decoder.decodeOption[String].emap(ResultType.fromWire)
+
+  given Encoder[CacheScope] = Encoder.encodeString.contramap:
+    case CacheScope.Public  => "public"
+    case CacheScope.Private => "private"
+
+  given Decoder[CacheScope] = Decoder.decodeString.emap:
+    case "public"  => Right(CacheScope.Public)
+    case "private" => Right(CacheScope.Private)
+    case other     => Left(s"Unknown cacheScope: $other")
+
+  given Encoder[CacheHints] = Encoder.instance: h =>
+    Json.obj("ttlMs" -> Json.fromLong(h.ttlMs), "cacheScope" -> h.cacheScope.asJson)
+
+  given Decoder[CacheHints] = Decoder.instance: cursor =>
+    for
+      ttl   <- cursor.get[Option[Long]]("ttlMs")
+      scope <- cursor.get[Option[CacheScope]]("cacheScope")
+    yield CacheHints(ttl.getOrElse(0L).max(0L), scope.getOrElse(CacheScope.Private))
+
+  given Encoder[RequestMeta] = Encoder.instance: m =>
+    Json
+      .obj(
+        McpMeta.ProtocolVersion    -> Json.fromString(m.protocolVersion),
+        McpMeta.ClientCapabilities -> m.clientCapabilities.asJson,
+        McpMeta.ClientInfo         -> m.clientInfo.asJson,
+        McpMeta.LogLevel           -> m.logLevel.asJson,
+        McpMeta.ProgressToken      -> m.progressToken.asJson
+      )
+      .dropNullValues
+
+  given Encoder[InputRequest] = Encoder.instance: r =>
+    val params = r match
+      case InputRequest.Elicit(p) => p.asJson
+      case InputRequest.Sample(p) => p.asJson
+      case InputRequest.ListRoots => Json.obj()
+    Json.obj("method" -> Json.fromString(r.method), "params" -> params)
+
+  given Decoder[InputRequest] = Decoder.instance: cursor =>
+    cursor.get[String]("method").flatMap {
+      case McpMethod.ElicitationCreate =>
+        cursor.get[ElicitParams]("params").map(InputRequest.Elicit(_))
+      case McpMethod.SamplingCreateMessage =>
+        cursor.get[CreateMessageParams]("params").map(InputRequest.Sample(_))
+      case McpMethod.RootsList => Right(InputRequest.ListRoots)
+      case other               =>
+        Left(DecodingFailure(s"Unsupported input request method: $other", cursor.history))
+    }
+
+  given Encoder[InputRequiredResult] = Encoder.instance: r =>
+    Json
+      .obj(
+        ResultType.Field -> (ResultType.InputRequired: ResultType).asJson,
+        "inputRequests"  -> r.inputRequests.asJson,
+        "requestState"   -> r.requestState.asJson
+      )
+      .dropNullValues
+
+  given Decoder[InputRequiredResult] = deriveDecoder
+
+  given Encoder[DiscoverResult] = Encoder.instance: d =>
+    Json
+      .obj(
+        "supportedVersions" -> d.supportedVersions.asJson,
+        "capabilities"      -> d.capabilities.asJson,
+        "instructions"      -> d.instructions.asJson,
+        "_meta" -> d.serverInfo.map(i => Json.obj(McpMeta.ServerInfo -> i.asJson)).asJson
+      )
+      .dropNullValues
+
+  given Decoder[DiscoverResult] = Decoder.instance: cursor =>
+    for
+      versions <- cursor.get[List[String]]("supportedVersions")
+      caps     <- cursor.get[ServerCapabilities]("capabilities")
+      info     <- cursor
+        .downField("_meta")
+        .get[Option[ServerInfo]](McpMeta.ServerInfo)
+        .orElse(
+          cursor.get[Option[ServerInfo]]("serverInfo")
+        )
+      instructions <- cursor.get[Option[String]]("instructions")
+    yield DiscoverResult(versions, caps, info, instructions)
+
+  given Encoder[SubscriptionFilter] = derivedEncoder[SubscriptionFilter]
+  given Decoder[SubscriptionFilter] = deriveDecoder
