@@ -17,7 +17,7 @@
 package mcp4s.transport
 
 import fs2.Stream
-import mcp4s.protocol.JsonRpcMessage
+import mcp4s.protocol.{JsonRpcMessage, Tool}
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
@@ -43,6 +43,12 @@ trait McpChannel[F[_]]:
     * others ignore it.
     */
   def negotiated(protocolVersion: String): F[Unit]
+
+  /** Called with each tool list the client receives. Streamable HTTP mirrors arguments annotated
+    * with `x-mcp-header` into `Mcp-Param-*` headers (2026-07-28) and needs the schemas for that;
+    * other transports ignore it.
+    */
+  def toolsListed(tools: List[Tool]): F[Unit]
 
 /** Timeouts shared by every transport.
   *

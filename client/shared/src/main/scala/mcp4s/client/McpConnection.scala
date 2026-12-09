@@ -22,6 +22,7 @@ import cats.effect.syntax.monadCancel.*
 import cats.syntax.all.*
 import io.circe.*
 import io.circe.syntax.*
+import fs2.Stream
 import org.typelevel.otel4s.Attribute
 import org.typelevel.otel4s.trace.Tracer
 import mcp4s.protocol.*
@@ -52,6 +53,12 @@ trait McpConnection[F[_]]:
 
   /** Usage hints the server returned at initialization, for the model's system prompt */
   def instructions: Option[String]
+
+  /** Whether this connection speaks the stateless protocol (2026-07-28): no session, every request
+    * carries its own `_meta`, and server requests for input arrive as input-required results that
+    * the connection answers with the client's handlers and retries.
+    */
+  def isStateless: Boolean = false
 
   // === Capability Checks ===
 
@@ -206,8 +213,17 @@ trait McpConnection[F[_]]:
 
   // === Lifecycle ===
 
-  /** Ping the server to check connectivity */
+  /** Ping the server to check connectivity (`server/discover` on a stateless connection, which has
+    * no `ping`).
+    */
   def ping: F[Unit]
+
+  /** Open a `subscriptions/listen` stream (2026-07-28) and emit the notifications it carries, for
+    * as long as the stream is consumed. The acknowledgement is consumed here. Notifications are
+    * also delivered to the client's notification handler. Fails on a legacy connection, which uses
+    * `resources/subscribe` and the session's own stream instead.
+    */
+  def listen(filter: SubscriptionFilter): Stream[F, ServerNotification]
 
   /** Cancel a pending request by ID.
     *
@@ -236,7 +252,9 @@ object McpConnection:
       sendRequest: JsonRpcRequest => F[Json],
       sendNotification: JsonRpcNotification => F[Unit],
       progressHandlers: Ref[F, Map[RequestId, ProgressParams => F[Unit]]],
-      tracer: Tracer[F]
+      tracer: Tracer[F],
+      stateless: Option[StatelessContext[F]] = None,
+      toolsListed: Option[List[Tool] => F[Unit]] = None
   ): F[McpConnection[F]] =
     Ref.of[F, Map[RequestId, Deferred[F, Unit]]](Map.empty).map { inFlightRequests =>
       new Impl[F](
@@ -246,9 +264,34 @@ object McpConnection:
         sendNotification,
         inFlightRequests,
         tracer,
-        progressHandlers
+        progressHandlers,
+        stateless,
+        toolsListed.getOrElse(_ => Concurrent[F].unit)
       )
     }
+
+  /** What a stateless (2026-07-28) connection needs beyond a legacy one.
+    *
+    * @param version
+    *   the protocol version sent on each request; renegotiated if the server answers -32022
+    * @param fulfil
+    *   answers one input request (elicitation, sampling, roots) with the client's handlers
+    * @param openListen
+    *   sends a `subscriptions/listen` request and streams the messages addressed to it
+    */
+  final class StatelessContext[F[_]](
+      val version: Ref[F, String],
+      val capabilities: ClientCapabilities,
+      val clientInfo: ClientInfo,
+      val logLevel: Ref[F, Option[LogLevel]],
+      val fulfil: InputRequest => F[Json],
+      val openListen: JsonRpcRequest => Stream[F, JsonRpcMessage],
+      val maxRounds: Int = 16
+  )
+
+  /** Methods on which a server may answer with an input-required result. */
+  private val InputMethods: Set[String] =
+    Set(McpMethod.ToolsCall, McpMethod.PromptsGet, McpMethod.ResourcesRead)
 
   /** A connection over an already-established channel with no progress routing (handy for tests and
     * custom transports).
@@ -279,8 +322,12 @@ object McpConnection:
       sendNotification: JsonRpcNotification => F[Unit],
       inFlightRequests: Ref[F, Map[RequestId, Deferred[F, Unit]]],
       tracer: Tracer[F],
-      progressHandlers: Ref[F, Map[RequestId, ProgressParams => F[Unit]]]
+      progressHandlers: Ref[F, Map[RequestId, ProgressParams => F[Unit]]],
+      stateless: Option[StatelessContext[F]],
+      toolsListed: List[Tool] => F[Unit]
   ) extends McpConnection[F]:
+
+    override val isStateless: Boolean = stateless.isDefined
 
     val serverInfo: ServerInfo                 = initResult.serverInfo
     val serverCapabilities: ServerCapabilities = initResult.capabilities
@@ -305,6 +352,72 @@ object McpConnection:
         decode: Json => F[A],
         onProgress: Option[ProgressParams => F[Unit]] = None
     ): F[A] =
+      stateless match
+        case None     => exchange(method, params, onProgress).flatMap(decode)
+        case Some(st) => statelessRequest(st, method, params, onProgress).flatMap(decode)
+
+    /** One stateless request, carried to completion: each input-required round is answered with the
+      * client's handlers and retried with `inputResponses` and the echoed `requestState`; a -32022
+      * answer is retried once with a version both sides support.
+      */
+    private def statelessRequest(
+        st: StatelessContext[F],
+        method: String,
+        params: Json,
+        onProgress: Option[ProgressParams => F[Unit]]
+    ): F[Json] =
+      def withMeta(p: Json): F[Json] =
+        (st.version.get, st.logLevel.get).mapN { (version, level) =>
+          val meta = RequestMeta(version, st.capabilities, Some(st.clientInfo), level).asJson
+          p.deepMerge(Json.obj("_meta" -> meta))
+        }
+
+      def loop(p: Json, round: Int, renegotiated: Boolean): F[Json] =
+        withMeta(p).flatMap(exchange(method, _, onProgress)).attempt.flatMap {
+          case Left(McpError.UnsupportedProtocolVersion(_, supported)) if !renegotiated =>
+            McpVersion.Modern.find(supported.contains) match
+              case Some(v) => st.version.set(v) *> loop(p, round, renegotiated = true)
+              case None    =>
+                st.version.get.flatMap(v =>
+                  Concurrent[F].raiseError(McpError.UnsupportedProtocolVersion(v, supported))
+                )
+          case Left(err)   => Concurrent[F].raiseError(err)
+          case Right(json) =>
+            ResultType.fromWire(json.hcursor.get[String](ResultType.Field).toOption) match
+              case Left(msg) => Concurrent[F].raiseError(McpError.InternalError(msg))
+              case Right(ResultType.Complete)      => Concurrent[F].pure(json)
+              case Right(ResultType.InputRequired) =>
+                if !InputMethods(method) then
+                  Concurrent[F].raiseError(
+                    McpError.InternalError(s"Server asked for input on $method, which cannot")
+                  )
+                else if round >= st.maxRounds then
+                  Concurrent[F].raiseError(
+                    McpError.InternalError(s"$method still needs input after $round rounds")
+                  )
+                else
+                  for
+                    requests <- json.hcursor
+                      .getOrElse[Map[String, InputRequest]]("inputRequests")(Map.empty)
+                      .liftTo[F]
+                    answers <- requests.toList.traverse((key, r) => st.fulfil(r).tupleLeft(key))
+                    state = json.hcursor.get[String]("requestState").toOption
+                    retry = p.mapObject { o =>
+                      val base =
+                        o.remove("requestState").add("inputResponses", Json.fromFields(answers))
+                      state.fold(base)(s => base.add("requestState", Json.fromString(s)))
+                    }
+                    result <- loop(retry, round + 1, renegotiated)
+                  yield result
+        }
+
+      loop(params, 0, renegotiated = false)
+
+    private def exchange(
+        method: String,
+        params: Json,
+        onProgress: Option[ProgressParams => F[Unit]]
+    ): F[Json] =
       tracer
         .span(s"mcp.client.$method")
         .use: span =>
@@ -321,7 +434,7 @@ object McpConnection:
             result <- Concurrent[F]
               .race(
                 cancelToken.get,
-                sendRequest(req).flatMap(decode)
+                sendRequest(req)
               )
               .flatMap {
                 case Left(_) =>
@@ -364,7 +477,11 @@ object McpConnection:
         cursorParams(cursor),
         json =>
           for
-            tools <- json.hcursor.get[List[Tool]]("tools").liftTo[F]
+            listed <- json.hcursor.get[List[Tool]]("tools").liftTo[F]
+            // SEP-2243: a tool whose x-mcp-header annotations are invalid MUST be ignored; the
+            // others stay usable.
+            tools = listed.filter(t => McpHeaders.params(t.inputSchema).isRight)
+            _ <- toolsListed(tools)
             next = json.hcursor.get[String]("nextCursor").toOption
           yield (tools, next)
       )
@@ -427,11 +544,18 @@ object McpConnection:
         }
       )
 
+    private def legacyOnly(method: String, alternative: String): F[Unit] =
+      Concurrent[F].raiseError(
+        McpError.MethodNotSupported(s"$method (stateless connection: use $alternative)")
+      )
+
     def subscribeResource(uri: String): F[Unit] =
-      requestJson(McpMethod.ResourcesSubscribe, Json.obj("uri" -> Json.fromString(uri))).void
+      if isStateless then legacyOnly(McpMethod.ResourcesSubscribe, "listen")
+      else requestJson(McpMethod.ResourcesSubscribe, Json.obj("uri" -> Json.fromString(uri))).void
 
     def unsubscribeResource(uri: String): F[Unit] =
-      requestJson(McpMethod.ResourcesUnsubscribe, Json.obj("uri" -> Json.fromString(uri))).void
+      if isStateless then legacyOnly(McpMethod.ResourcesUnsubscribe, "listen")
+      else requestJson(McpMethod.ResourcesUnsubscribe, Json.obj("uri" -> Json.fromString(uri))).void
 
     def listPrompts(cursor: Option[String] = None): F[(List[Prompt], Option[String])] =
       request(
@@ -461,7 +585,10 @@ object McpConnection:
       )
 
     def setLogLevel(level: LogLevel): F[Unit] =
-      requestJson(McpMethod.LoggingSetLevel, Json.obj("level" -> level.asJson)).void
+      stateless match
+        // Stateless: the level rides on each later request's _meta.
+        case Some(st) => st.logLevel.set(Some(level))
+        case None => requestJson(McpMethod.LoggingSetLevel, Json.obj("level" -> level.asJson)).void
 
     private def taskParams(taskId: String): Json =
       Json.obj("taskId" -> Json.fromString(taskId))
@@ -495,7 +622,29 @@ object McpConnection:
       )
 
     def ping: F[Unit] =
-      requestJson(McpMethod.Ping).void
+      if isStateless then requestJson(McpMethod.ServerDiscover).void
+      else requestJson(McpMethod.Ping).void
+
+    def listen(filter: SubscriptionFilter): Stream[F, ServerNotification] =
+      stateless match
+        case None =>
+          Stream.raiseError[F](McpError.MethodNotSupported(McpMethod.SubscriptionsListen))
+        case Some(st) =>
+          Stream.eval((nextId, st.version.get).tupled).flatMap { (id, version) =>
+            val meta = RequestMeta(version, st.capabilities, Some(st.clientInfo)).asJson
+            val req  = JsonRpcRequest(
+              id,
+              McpMethod.SubscriptionsListen,
+              Some(Json.obj("notifications" -> filter.asJson, "_meta" -> meta))
+            )
+            st.openListen(req).flatMap {
+              case n: JsonRpcNotification if n.method != McpMethod.SubscriptionsAcknowledged =>
+                Stream.emit(ServerNotification.fromJsonRpc(n))
+              case JsonRpcErrorResponse(_, error) =>
+                Stream.raiseError[F](McpError.fromJsonRpcError(error, id))
+              case _ => Stream.empty
+            }
+          }
 
     def cancel(requestId: RequestId, reason: Option[String] = None): F[Unit] =
       for

@@ -29,7 +29,7 @@ import org.http4s.headers.`Content-Type`
 import org.typelevel.ci.CIString
 import org.typelevel.otel4s.context.propagation.TextMapUpdater
 import org.typelevel.otel4s.trace.Tracer
-import mcp4s.client.{ConnectionRunner, McpClient, McpConnection}
+import mcp4s.client.{ConnectionRunner, McpClient, McpConnection, ProtocolPreference}
 import mcp4s.protocol.*
 import mcp4s.protocol.Codecs.given
 import mcp4s.transport.{McpChannel, Timeouts}
@@ -50,7 +50,8 @@ final case class HttpTransportConfig[F[_]](
     /** Maximum queue size for incoming messages (bounded queue with backpressure) */
     maxQueueSize: Int = 1024,
     timeouts: Timeouts = Timeouts.default,
-    listen: Boolean = true
+    listen: Boolean = true,
+    protocol: ProtocolPreference = ProtocolPreference.default
 )
 
 /** Streamable HTTP transport for MCP clients (spec 2025-11-25).
@@ -86,12 +87,16 @@ object HttpClientTransport:
             for
               sessionIdRef <- Ref.of[F, Option[String]](None)
               versionRef   <- Ref.of[F, Option[String]](None)
+              paramsRef    <- Ref.of[F, Map[String, List[McpHeaders.Param]]](Map.empty)
+              lastEventRef <- Ref.of[F, Option[String]](None)
               inbox        <- Queue.bounded[F, JsonRpcMessage](config.maxQueueSize)
             yield new HttpChannel[F](
               httpClient,
               config,
               sessionIdRef,
               versionRef,
+              paramsRef,
+              lastEventRef,
               inbox,
               supervisor,
               tracer
@@ -105,7 +110,13 @@ object HttpClientTransport:
       config: HttpTransportConfig[F],
       httpClient: Client[F]
   )(using Tracer[F]): CatsResource[F, McpConnection[F]] =
-    ConnectionRunner.run(client, apply(httpClient, config), config.timeouts, summon[Tracer[F]])
+    ConnectionRunner.run(
+      client,
+      apply(httpClient, config),
+      config.timeouts,
+      summon[Tracer[F]],
+      config.protocol
+    )
 
   /** One MCP channel over Streamable HTTP.
     *
@@ -118,6 +129,8 @@ object HttpClientTransport:
       config: HttpTransportConfig[F],
       sessionIdRef: Ref[F, Option[String]],
       versionRef: Ref[F, Option[String]],
+      paramsRef: Ref[F, Map[String, List[McpHeaders.Param]]],
+      lastEventRef: Ref[F, Option[String]],
       inbox: Queue[F, JsonRpcMessage],
       supervisor: Supervisor[F],
       tracer: Tracer[F]
@@ -132,15 +145,54 @@ object HttpClientTransport:
     def send(message: JsonRpcMessage): F[Unit] =
       message match
         case req: JsonRpcRequest =>
-          post(req.asJson).flatMap(drainResponse(req.id, _))
+          requestHeaders(req.method, req.params).flatMap { extra =>
+            post(req.asJson, extra).flatMap(drainResponse(req.id, _))
+          }
+        case notif: JsonRpcNotification =>
+          // Notifications expect no correlated reply; POST them and ignore the (202) body.
+          post(notif.asJson, methodHeader(notif.method)).flatMap(_.use(checkStatus))
         case other =>
-          // Notifications and responses to server-initiated requests expect no correlated
-          // reply; POST them and ignore the (202 Accepted) response body.
-          post(other.asJson).flatMap(_.use(checkStatus))
+          post(other.asJson, Headers.empty).flatMap(_.use(checkStatus))
 
     def negotiated(protocolVersion: String): F[Unit] =
+      // 2026-07-28 has no sessions and no standalone GET stream: notifications arrive on
+      // subscriptions/listen instead.
+      val standalone = config.listen && !McpVersion.isModern(protocolVersion)
       versionRef.set(Some(protocolVersion)) *>
-        (if config.listen then supervisor.supervise(listen).void else F.unit)
+        (if standalone then supervisor.supervise(listen).void else F.unit)
+
+    def toolsListed(tools: List[Tool]): F[Unit] =
+      paramsRef.update(
+        _ ++ tools.flatMap(t => McpHeaders.params(t.inputSchema).toOption.map(t.name -> _))
+      )
+
+    private def methodHeader(method: String): Headers =
+      Headers(Header.Raw(CIString(McpHeaders.Method), method))
+
+    /** The standard request headers (SEP-2243): `Mcp-Method` always, `Mcp-Name` for the methods
+      * that name a target, and `Mcp-Param-*` for tool arguments annotated with `x-mcp-header`.
+      */
+    private def requestHeaders(method: String, params: Option[Json]): F[Headers] =
+      val name = McpHeaders
+        .nameOf(method, params)
+        .map(n => Header.Raw(CIString(McpHeaders.Name), McpHeaders.encodeValue(n)))
+      val mirrored: F[List[Header.Raw]] =
+        (method, McpHeaders.nameOf(method, params)) match
+          case (McpMethod.ToolsCall, Some(tool)) =>
+            paramsRef.get.map { known =>
+              val arguments = params.flatMap(_.hcursor.downField("arguments").focus)
+              known.getOrElse(tool, Nil).flatMap { p =>
+                arguments
+                  .flatMap(p.valueIn)
+                  .map(v => Header.Raw(CIString(p.headerName), McpHeaders.encodeValue(v)))
+              }
+            }
+          case _ => F.pure(Nil)
+      // A stateless request names its version in _meta; the header MUST match it.
+      val version = params
+        .flatMap(_.hcursor.downField("_meta").get[String](McpMeta.ProtocolVersion).toOption)
+        .map(v => Header.Raw(ProtocolVersionHeaderName, v))
+      mirrored.map(ps => methodHeader(method) ++ Headers(name.toList ++ version.toList ++ ps))
 
     /** Explicitly end the session (HTTP DELETE); best effort, errors are ignored. */
     def terminateSession: F[Unit] =
@@ -171,10 +223,14 @@ object HttpClientTransport:
           sessionIdOpt.fold(authed)(id => authed.put(Header.Raw(SessionHeaderName, id)))
         versionOpt.fold(withSession)(v => withSession.put(Header.Raw(ProtocolVersionHeaderName, v)))
 
-    private def post(body: Json): F[CatsResource[F, Response[F]]] =
+    /** `base` with every header named in `extra` replaced by extra's value. */
+    private def overriding(base: Headers, extra: Headers): Headers =
+      Headers(base.headers.filterNot(h => extra.headers.exists(_.name == h.name)) ++ extra.headers)
+
+    private def post(body: Json, extra: Headers): F[CatsResource[F, Response[F]]] =
       headers.map { hs =>
         httpClient.run(
-          Request[F](method = Method.POST, uri = endpointUri, headers = hs)
+          Request[F](method = Method.POST, uri = endpointUri, headers = overriding(hs, extra))
             .withEntity(body)
             .withContentType(`Content-Type`(MediaType.application.json))
         )
@@ -230,7 +286,25 @@ object HttpClientTransport:
                   )
             }
 
-        checkStatus(resp) *> captureSession *> consume
+        if resp.status.isSuccess then captureSession *> consume
+        else
+          // A 2026-07-28 server answers protocol errors with a 4xx status and a JSON-RPC error
+          // body; hand that to the waiting request so its code (e.g. -32022) survives.
+          resp.bodyText.compile.string.attempt.flatMap { body =>
+            body.toOption.flatMap(b =>
+              io.circe.parser.parse(b).flatMap(_.as[JsonRpcErrorResponse]).toOption
+            ) match
+              case Some(err) =>
+                val forgetSession =
+                  if resp.status == Status.NotFound then sessionIdRef.set(None) else F.unit
+                forgetSession *> inbox.offer(
+                  JsonRpcErrorResponse(
+                    if err.id == RequestId.NullId then requestId else err.id,
+                    err.error
+                  )
+                )
+              case None => checkStatus(resp.withEntity(body.getOrElse("")))
+          }
       }
 
     private def isSse(resp: Response[F]): Boolean =
@@ -244,6 +318,7 @@ object HttpClientTransport:
     private def sseMessages(resp: Response[F]): Stream[F, JsonRpcMessage] =
       resp.body
         .through(ServerSentEvent.decoder[F])
+        .evalTap(event => event.id.traverse_(id => lastEventRef.set(Some(id.value))))
         .evalMapFilter { event =>
           event.data.map(_.trim).filter(_.nonEmpty) match
             case None       => F.pure(Option.empty[JsonRpcMessage])
@@ -261,10 +336,13 @@ object HttpClientTransport:
       */
     private def listen: F[Unit] =
       def once: F[Boolean] =
-        headers.flatMap { hs =>
+        (headers, lastEventRef.get).tupled.flatMap { (hs, lastEvent) =>
+          // Resume after the last event seen, so a stream the server closed mid-request can
+          // deliver what was missed.
+          val resume = lastEvent.map(id => Header.Raw(CIString("Last-Event-ID"), id)).toList
           httpClient
             .run(
-              Request[F](method = Method.GET, uri = endpointUri, headers = hs)
+              Request[F](method = Method.GET, uri = endpointUri, headers = hs ++ Headers(resume))
                 .putHeaders(Header.Raw(AcceptHeaderName, "text/event-stream"))
             )
             .use { resp =>

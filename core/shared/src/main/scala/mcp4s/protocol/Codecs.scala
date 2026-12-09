@@ -917,12 +917,12 @@ object Codecs:
     for
       versions <- cursor.get[List[String]]("supportedVersions")
       caps     <- cursor.get[ServerCapabilities]("capabilities")
-      info     <- cursor
+      inMeta   <- cursor
         .downField("_meta")
         .get[Option[ServerInfo]](McpMeta.ServerInfo)
-        .orElse(
-          cursor.get[Option[ServerInfo]]("serverInfo")
-        )
+        .orElse(Right(None))
+      inBody <- cursor.get[Option[ServerInfo]]("serverInfo")
+      info = inMeta.orElse(inBody)
       instructions <- cursor.get[Option[String]]("instructions")
     yield DiscoverResult(versions, caps, info, instructions)
 

@@ -54,9 +54,10 @@ object McpHeaders:
     * otherwise (or when it would read as the sentinel) as `=?base64?...?=` of its UTF-8 bytes.
     */
   def encodeValue(value: String): String =
-    val plain = value.nonEmpty && value.forall(c => c >= 0x20 && c <= 0x7e) &&
+    // An empty value is sent as an empty header: there is nothing to protect.
+    val plain = value.isEmpty || (value.forall(c => c >= 0x20 && c <= 0x7e) &&
       value.head != ' ' && value.last != ' ' &&
-      !(value.startsWith(Prefix) && value.endsWith(Suffix))
+      !(value.startsWith(Prefix) && value.endsWith(Suffix)))
     if plain then value
     else s"$Prefix${ByteVector(value.getBytes(UTF_8)).toBase64}$Suffix"
 

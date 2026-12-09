@@ -447,7 +447,13 @@ object HttpTransport:
             case StatelessHandler.Outcome.Listen(_, _) => F.unit
           }
           .start
-        first    <- F.race(streaming.get, outcome.get)
+        raced <- F.race(streaming.get, outcome.get)
+        // Both can finish together: once any notification is queued, the reply must follow it on
+        // the stream rather than replace it with a bare JSON body.
+        started <- streaming.tryGet
+        first = raced match
+          case Right(StatelessHandler.Outcome.Reply(_, _)) if started.isDefined => Left(())
+          case other                                                            => other
         response <- first match
           case Right(StatelessHandler.Outcome.Reply(msg, status)) => respond(msg, status, span)
           case Right(StatelessHandler.Outcome.Listen(_, notifications)) =>
