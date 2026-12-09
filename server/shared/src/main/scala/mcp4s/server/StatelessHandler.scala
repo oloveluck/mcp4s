@@ -16,10 +16,12 @@
 
 package mcp4s.server
 
-import cats.effect.{Async, Ref}
+import cats.effect.{Async, Ref, Resource}
 import cats.effect.std.SecureRandom
+import cats.effect.syntax.spawn.*
 import cats.syntax.all.*
 import fs2.Stream
+import fs2.concurrent.Topic
 import io.circe.{Decoder, Json, JsonObject}
 import io.circe.syntax.*
 import org.typelevel.otel4s.Attribute
@@ -69,6 +71,7 @@ final class StatelessHandler[F[_]] private (
     server: Server[F],
     config: StatelessConfig,
     stateKey: Array[Byte],
+    changes: Topic[F, StatelessHandler.Change],
     tracer: Tracer[F]
 )(using F: Async[F]):
   import StatelessHandler.*
@@ -281,19 +284,22 @@ final class StatelessHandler[F[_]] private (
     val tag    = Json.obj(McpMeta.SubscriptionId -> id.asJson)
     def notify(method: String, fields: (String, Json)*) =
       JsonRpcNotification(method, Some(Json.obj((("_meta" -> tag) +: fields)*)))
-    val ack   = notify(McpMethod.SubscriptionsAcknowledged, "notifications" -> filter.asJson)
-    val lists = server.listChanges
-      .filter {
-        case ListChange.Tools     => filter.wantsToolsListChanged
-        case ListChange.Prompts   => filter.wantsPromptsListChanged
-        case ListChange.Resources => filter.wantsResourcesListChanged
-      }
-      .map(change => notify(change.notificationMethod))
-    val updates = server.resourceChanges
-      .filter(filter.wantsResource)
-      .map(uri => notify(McpMethod.ResourcesUpdated, "uri" -> Json.fromString(uri)))
-    // The acknowledgement goes first; nothing is sent for the subscription before it.
-    Stream.emit(ack) ++ lists.merge(updates)
+    val ack = notify(McpMethod.SubscriptionsAcknowledged, "notifications" -> filter.asJson)
+    val forward: Change => Option[JsonRpcMessage] =
+      case Left(ListChange.Tools) if filter.wantsToolsListChanged =>
+        Some(notify(ListChange.Tools.notificationMethod))
+      case Left(ListChange.Prompts) if filter.wantsPromptsListChanged =>
+        Some(notify(ListChange.Prompts.notificationMethod))
+      case Left(ListChange.Resources) if filter.wantsResourcesListChanged =>
+        Some(notify(ListChange.Resources.notificationMethod))
+      case Right(uri) if filter.wantsResource(uri) =>
+        Some(notify(McpMethod.ResourcesUpdated, "uri" -> Json.fromString(uri)))
+      case _ => None
+    // Subscribe before acknowledging: a client may change a list as soon as it sees the
+    // acknowledgement, and that change must reach this stream.
+    Stream.resource(changes.subscribeAwait(ListenBuffer)).flatMap { subscription =>
+      Stream.emit(ack) ++ subscription.map(forward).unNone
+    }
 
 object StatelessHandler:
 
@@ -323,13 +329,32 @@ object StatelessHandler:
       */
     case Listen(id: RequestId, notifications: Stream[F, JsonRpcMessage])
 
+  /** A list change, or the URI of an updated resource. */
+  private[server] type Change = Either[ListChange, String]
+
+  /** Changes buffered per listen stream before a slow reader holds up the others. */
+  private val ListenBuffer = 256
+
+  /** A handler for `server`. While the resource is open, the handler follows the server's list and
+    * resource changes, so a listen stream gets every change made after its acknowledgement.
+    */
   def apply[F[_]: Async](server: Server[F], config: StatelessConfig = StatelessConfig.default)(using
       tracer: Tracer[F]
-  ): F[StatelessHandler[F]] =
+  ): Resource[F, StatelessHandler[F]] =
     val key = config.requestStateKey match
       case Some(k) => k.toArray.pure[F]
       case None    => SecureRandom.javaSecuritySecureRandom[F].flatMap(_.nextBytes(32))
-    key.map(new StatelessHandler(server, config, _, tracer))
+    for
+      stateKey <- Resource.eval(key)
+      changes  <- Resource.eval(Topic[F, Change])
+      _        <- server.listChanges
+        .map(Left(_))
+        .merge(server.resourceChanges.map(Right(_)))
+        .evalMap(changes.publish1)
+        .compile
+        .drain
+        .background
+    yield new StatelessHandler(server, config, stateKey, changes, tracer)
 
   /** Whether a request uses the stateless revision: it is one of the methods that only exist there,
     * or it carries modern per-request `_meta`. Everything else belongs to a legacy session.

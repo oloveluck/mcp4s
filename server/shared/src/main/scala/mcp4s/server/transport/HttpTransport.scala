@@ -185,7 +185,7 @@ object HttpTransport:
           .map(Sessions.stateless(_))
     for
       s         <- sessions
-      stateless <- CatsResource.eval(StatelessHandler[F](server, config.stateless))
+      stateless <- StatelessHandler[F](server, config.stateless)
     yield new Routes[F](s, stateless, server, config, summon[Tracer[F]]).routes
 
   /** Start an HTTP server for the given MCP server.

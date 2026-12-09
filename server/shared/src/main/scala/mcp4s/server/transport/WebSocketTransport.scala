@@ -128,17 +128,20 @@ object WebSocketTransport:
         outQueue.offer(WebSocketFrame.Text(message.asJson.noSpaces))
       session <- ServerSession
         .create[F](server, Outbound.uniform(send), config.requestTimeout, tracer)
-      handler  <- StatelessHandler[F](server, config.stateless)(using Async[F], tracer)
-      modern   <- ModernRouter[F](handler)
       response <-
         // Incoming frames are handled under a connection-scoped Supervisor: dispatch runs in its
         // own fiber so the receive pipe stays free (a tool may await a sampling/elicitation round
         // trip whose answer is a later frame), and a handler still running when the socket closes
         // is cancelled rather than leaked.
+        val connection = for
+          supervisor <- Supervisor[F]
+          handler    <- StatelessHandler[F](server, config.stateless)(using Async[F], tracer)
+          modern     <- CatsResource.make(ModernRouter[F](handler))(_.close)
+        yield (supervisor, modern)
         val receive: Pipe[F, WebSocketFrame, Unit] = in =>
           Stream
-            .resource(Supervisor[F])
-            .flatMap { supervisor =>
+            .resource(connection)
+            .flatMap { (supervisor, modern) =>
               in.evalMap {
                 case WebSocketFrame.Text(text, _) =>
                   tracer
@@ -148,7 +151,7 @@ object WebSocketTransport:
                 case _                         => Async[F].unit
               }
             }
-            .onFinalize(modern.close *> session.close)
+            .onFinalize(session.close)
 
         wsb.build(Stream.fromQueueUnterminated(outQueue), receive)
     yield response

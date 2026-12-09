@@ -16,7 +16,7 @@
 
 package mcp4s.server.transport
 
-import cats.effect.{Async, LiftIO}
+import cats.effect.{Async, LiftIO, Resource}
 import cats.effect.std.Queue
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -98,14 +98,15 @@ object StdioTransport:
           .through(output)
 
       val open = for
-        session <- ServerSession
-          .create[F](server, Outbound.uniform(send), config.requestTimeout, tracer)
+        session <- Resource.make(
+          ServerSession.create[F](server, Outbound.uniform(send), config.requestTimeout, tracer)
+        )(_.close)
         handler <- StatelessHandler[F](server, config.stateless)
-        modern  <- ModernRouter[F](handler)
+        modern  <- Resource.make(ModernRouter[F](handler))(_.close)
       yield (session, modern)
 
       open
-        .bracket { case (session, modern) =>
+        .use { case (session, modern) =>
           // Responses are emitted in completion order (JSON-RPC correlates by id, not order);
           // the single writer keeps the output serial.
           val reader: Stream[F, Unit] =
@@ -122,7 +123,7 @@ object StdioTransport:
           writer.compile.drain.background.use { writerDone =>
             reader.compile.drain *> outQueue.offer(None) *> writerDone.void
           }
-        } { case (session, modern) => modern.close *> session.close }
+        }
     }
 
   private def handleLine[F[_]: Async](
