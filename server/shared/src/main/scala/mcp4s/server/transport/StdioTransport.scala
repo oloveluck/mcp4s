@@ -16,7 +16,7 @@
 
 package mcp4s.server.transport
 
-import cats.effect.{Async, LiftIO}
+import cats.effect.{Async, LiftIO, Resource}
 import cats.effect.std.Queue
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -43,7 +43,8 @@ import scala.concurrent.duration.*
 final case class StdioConfig(
     requestTimeout: FiniteDuration = 5.minutes,
     maxConcurrentRequests: Int = 256,
-    maxQueueSize: Int = 1024
+    maxQueueSize: Int = 1024,
+    stateless: StatelessConfig = StatelessConfig.default
 )
 
 object StdioConfig:
@@ -96,9 +97,16 @@ object StdioTransport:
           .through(text.utf8.encode)
           .through(output)
 
-      ServerSession
-        .create[F](server, Outbound.uniform(send), config.requestTimeout, tracer)
-        .bracket { session =>
+      val open = for
+        session <- Resource.make(
+          ServerSession.create[F](server, Outbound.uniform(send), config.requestTimeout, tracer)
+        )(_.close)
+        handler <- StatelessHandler[F](server, config.stateless)
+        modern  <- Resource.make(ModernRouter[F](handler))(_.close)
+      yield (session, modern)
+
+      open
+        .use { case (session, modern) =>
           // Responses are emitted in completion order (JSON-RPC correlates by id, not order);
           // the single writer keeps the output serial.
           val reader: Stream[F, Unit] =
@@ -106,23 +114,31 @@ object StdioTransport:
               .through(text.utf8.decode)
               .through(text.lines)
               .filter(_.nonEmpty)
-              .parEvalMapUnordered(config.maxConcurrentRequests)(handleLine(session, _))
+              .parEvalMapUnordered(config.maxConcurrentRequests)(
+                handleLine(session, modern, send, _)
+              )
               .unNone
               .evalMap(send)
 
           writer.compile.drain.background.use { writerDone =>
             reader.compile.drain *> outQueue.offer(None) *> writerDone.void
           }
-        }(_.close)
+        }
     }
 
   private def handleLine[F[_]: Async](
       session: ServerSession[F],
+      modern: ModernRouter[F],
+      send: JsonRpcMessage => F[Unit],
       line: String
   ): F[Option[JsonRpcMessage]] =
     decode[JsonRpcMessage](line) match
-      case Right(message) => session.handle(message)
-      case Left(err)      =>
+      case Right(message) =>
+        modern.route(message, send).flatMap {
+          case Some(_) => Async[F].pure(None)
+          case None    => session.handle(message)
+        }
+      case Left(err) =>
         Async[F]
           .pure(JsonRpcErrorResponse(RequestId.NullId, JsonRpcError.parseError(err.getMessage)))
           .map(Some(_))

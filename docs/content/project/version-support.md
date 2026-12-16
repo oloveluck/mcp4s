@@ -24,7 +24,15 @@ Scala versions, JVM requirements, and dependency versions for mcp4s.
 
 ## MCP Protocol Version
 
-mcp4s implements the **MCP 2025-11-25** protocol specification and negotiates down to 2024-11-05 with older peers (`McpVersion.Supported`). The in-progress draft revision (`2026-07-28`, stateless architecture) is not implemented.
+mcp4s implements **MCP 2026-07-28** (the stateless revision) and **2025-11-25**, and negotiates down to 2024-11-05 with older peers (`McpVersion.Supported`). Servers answer both eras on the same endpoint; clients discover which one a server speaks and fall back to an `initialize` session. See [Protocol versions](../concepts/protocol-versions.md).
+
+| Revision | Server | Client |
+|---|---|---|
+| 2026-07-28 | yes (tasks extension not offered) | yes (OAuth flows not implemented) |
+| 2025-11-25 | yes | yes |
+| 2025-06-18, 2025-03-26, 2024-11-05 | negotiated at `initialize` | accepted from the server |
+
+Conformance is checked in CI against the official suite: the stable 0.1.16 release (`sbt conformance`) and the 0.2.0 pre-release that covers 2026-07-28 (`sbt conformanceNext`, server and client).
 
 ## Build Tool
 

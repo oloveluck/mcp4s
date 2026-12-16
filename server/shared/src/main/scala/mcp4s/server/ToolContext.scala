@@ -16,14 +16,26 @@
 
 package mcp4s.server
 
-import cats.{Applicative, ApplicativeError}
+import cats.{ApplicativeError, MonadThrow}
+import cats.syntax.all.*
 import io.circe.Json
+import io.circe.syntax.*
 import mcp4s.protocol.*
+import mcp4s.protocol.Codecs.given
 
-/** Context passed to tool handlers for advanced operations.
+/** Context passed to tool (and context-aware prompt) handlers.
   *
-  * Provides access to server-to-client capabilities like sampling, elicitation, progress reporting,
-  * and logging within tool handlers.
+  * Gives a handler what the protocol lets it ask of the client while it runs: user input
+  * (elicitation), LLM completions (sampling), the client's roots, progress reporting and logging.
+  *
+  * The same handler code works on both protocol eras:
+  *
+  *   - with a legacy (handshake-based) client, `sampling`, `elicitation`, `listRoots` and `inputs`
+  *     send server-to-client requests and wait for the answers;
+  *   - with a 2026-07-28 client they use multi round-trip requests: the server answers the call
+  *     with an `input_required` result, the client retries with the answers, and the handler runs
+  *     again from the start, this time receiving them. Code a handler runs before it asks for input
+  *     therefore runs once per round and should be free of side effects that must not repeat.
   *
   * @example
   *   {{{
@@ -46,13 +58,25 @@ import mcp4s.protocol.*
   */
 trait ToolContext[F[_]]:
 
-  /** Access to server-to-client sampling requests */
+  /** Ask the client's LLM for a completion (`sampling/createMessage`). */
   def sampling: SamplingRequester[F]
 
-  /** Access to server-to-client elicitation requests */
+  /** Ask the user for input (`elicitation/create`). */
   def elicitation: ElicitationRequester[F]
 
-  /** Report progress for the current tool execution.
+  /** Ask for the client's roots (`roots/list`). Fails when the client does not offer roots. */
+  def listRoots: F[ListRootsResult]
+
+  /** Ask for several inputs at once, keyed by names of the handler's choosing.
+    *
+    * Returns the client's answer to every request, as the raw result object (decode it with the
+    * matching codec: `ElicitResult`, `CreateMessageResult` or `ListRootsResult`). With a 2026-07-28
+    * client all of them travel in a single `input_required` round; a request the client never
+    * answered is asked again.
+    */
+  def inputs(requests: Map[String, InputRequest]): F[InputResponses]
+
+  /** Report progress for the current request (sent only when the client asked for progress).
     *
     * @param progress
     *   Current progress value
@@ -61,36 +85,25 @@ trait ToolContext[F[_]]:
     */
   def progress(progress: Double, total: Option[Double]): F[Unit]
 
-  /** Emit a log message to the client.
-    *
-    * @param level
-    *   The log level
-    * @param message
-    *   The log message
-    * @param data
-    *   Optional additional data as JSON
+  /** Emit a log message to the client. Dropped when the client did not ask for messages at this
+    * level (`logging/setLevel` in legacy sessions, the request's `logLevel` in 2026-07-28).
     */
   def log(level: LogLevel, message: String, data: Option[Json] = None): F[Unit]
 
-  /** The request ID for the current tool call, used for progress tokens */
+  /** The id of the request being handled. */
   def requestId: RequestId
+
+  /** The capabilities the client declared: per request in 2026-07-28, at `initialize` before. */
+  def clientCapabilities: ClientCapabilities
 
 object ToolContext:
 
-  /** Create a full tool context with all capabilities.
+  /** Create a context whose `inputs` are answered one request at a time through the given
+    * requesters (how a legacy session reaches its client).
     *
-    * @param sampler
-    *   The sampling requester to use
-    * @param eliciter
-    *   The elicitation requester to use
-    * @param reqId
-    *   The request ID for progress reporting
     * @param progressToken
-    *   Optional progress token from _meta (used instead of reqId for progress notifications)
-    * @param progressFn
-    *   Function to send progress notifications
-    * @param loggingFn
-    *   Function to send logging notifications
+    *   the client's `_meta.progressToken`; progress is reported against it, or against `reqId` when
+    *   absent
     */
   def apply[F[_]](
       sampler: SamplingRequester[F],
@@ -98,13 +111,20 @@ object ToolContext:
       reqId: RequestId,
       progressToken: Option[RequestId],
       progressFn: (RequestId, Double, Option[Double]) => F[Unit],
-      loggingFn: (LogLevel, String, Option[Json]) => F[Unit]
-  ): ToolContext[F] =
+      loggingFn: (LogLevel, String, Option[Json]) => F[Unit],
+      roots: Option[F[ListRootsResult]] = None,
+      capabilities: ClientCapabilities = ClientCapabilities()
+  )(using F: MonadThrow[F]): ToolContext[F] =
     val token = progressToken.getOrElse(reqId)
     new ToolContext[F]:
-      def sampling: SamplingRequester[F]                         = sampler
-      def elicitation: ElicitationRequester[F]                   = eliciter
-      def requestId: RequestId                                   = reqId
+      def sampling: SamplingRequester[F]         = sampler
+      def elicitation: ElicitationRequester[F]   = eliciter
+      def requestId: RequestId                   = reqId
+      def clientCapabilities: ClientCapabilities = capabilities
+      def listRoots: F[ListRootsResult]          =
+        roots.getOrElse(F.raiseError(McpError.CapabilityNotSupported("roots")))
+      def inputs(requests: Map[String, InputRequest]): F[InputResponses] =
+        sequentialInputs(this, requests)
       def progress(prog: Double, total: Option[Double]): F[Unit] =
         progressFn(token, prog, total)
       def log(level: LogLevel, message: String, data: Option[Json]): F[Unit] =
@@ -117,21 +137,43 @@ object ToolContext:
     MinimalToolContext(sampler, ElicitationRequester.unsupported[F], reqId)
 
   /** Create a minimal tool context with elicitation support */
-  def minimal[F[_]: Applicative](
+  def minimal[F[_]](
       sampler: SamplingRequester[F],
       eliciter: ElicitationRequester[F],
       reqId: RequestId
-  ): ToolContext[F] =
+  )(using F: ApplicativeError[F, Throwable]): ToolContext[F] =
     MinimalToolContext(sampler, eliciter, reqId)
+
+  /** Answer `requests` one at a time through the context's single-request methods. */
+  private[server] def sequentialInputs[F[_]](
+      ctx: ToolContext[F],
+      requests: Map[String, InputRequest]
+  )(using
+      F: MonadThrow[F]
+  ): F[InputResponses] =
+    requests.toList
+      .traverse { (key, request) =>
+        val answer: F[Json] = request match
+          case InputRequest.Elicit(p) => ctx.elicitation.elicit(p).map(_.asJson)
+          case InputRequest.Sample(p) => ctx.sampling.createMessage(p).map(_.asJson)
+          case InputRequest.ListRoots => ctx.listRoots.map(_.asJson)
+        answer.tupleLeft(key)
+      }
+      .map(_.toMap)
 
   final private class MinimalToolContext[F[_]](
       val sampler: SamplingRequester[F],
       val eliciter: ElicitationRequester[F],
       val reqId: RequestId
-  )(using F: Applicative[F])
+  )(using F: ApplicativeError[F, Throwable])
       extends ToolContext[F]:
-    def sampling: SamplingRequester[F]                                     = sampler
-    def elicitation: ElicitationRequester[F]                               = eliciter
-    def requestId: RequestId                                               = reqId
+    def sampling: SamplingRequester[F]         = sampler
+    def elicitation: ElicitationRequester[F]   = eliciter
+    def requestId: RequestId                   = reqId
+    def clientCapabilities: ClientCapabilities = ClientCapabilities()
+    def listRoots: F[ListRootsResult] = F.raiseError(McpError.CapabilityNotSupported("roots"))
+    def inputs(requests: Map[String, InputRequest]): F[InputResponses] =
+      if requests.isEmpty then F.pure(Map.empty)
+      else F.raiseError(McpError.CapabilityNotSupported(requests.values.head.method))
     def progress(prog: Double, total: Option[Double]): F[Unit]             = F.unit
     def log(level: LogLevel, message: String, data: Option[Json]): F[Unit] = F.unit

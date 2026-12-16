@@ -134,6 +134,14 @@ private[transport] object ServerSession:
             else Async[F].unit
           }
         }
+        // List changes go to every initialized session as notifications/.../list_changed.
+        .merge(server.listChanges.evalMap { change =>
+          dispatcher.protocolVersion.flatMap { v =>
+            Async[F].whenA(v.isDefined)(
+              outbound.standalone(JsonRpcNotification(change.notificationMethod, None))
+            )
+          }
+        })
         .compile
         .drain
         .start
@@ -192,23 +200,24 @@ private[transport] object ServerSession:
           send(
             JsonRpcNotification(
               McpMethod.LoggingMessage,
-              Some(LogMessage(level, None, logPayload(message, data)).asJson)
+              Some(LogMessage(level, None, mcp4s.server.LogPayload(message, data)).asJson)
             )
           )
       }
 
-    ToolContext[F](sampling, elicitation, reqId, progressToken, progress, log)
+    val roots: F[ListRootsResult] =
+      tracer.span("mcp.roots.list").surround {
+        if clientCaps.roots.isDefined then request[ListRootsResult](McpMethod.RootsList, Json.obj())
+        else F.raiseError(McpError.CapabilityNotSupported("roots"))
+      }
 
-  /** When both a message and structured data are given, the message is folded into the data payload
-    * rather than dropped.
-    */
-  private def logPayload(message: String, data: Option[Json]): Json =
-    data match
-      case None                       => Json.fromString(message)
-      case Some(d) if message.isEmpty => d
-      case Some(d)                    =>
-        d.asObject match
-          case Some(obj) if !obj.contains("message") =>
-            Json.fromJsonObject(("message" -> Json.fromString(message)) +: obj)
-          case Some(_) => d
-          case None    => Json.obj("message" -> Json.fromString(message), "data" -> d)
+    ToolContext[F](
+      sampling,
+      elicitation,
+      reqId,
+      progressToken,
+      progress,
+      log,
+      roots = Some(roots),
+      capabilities = clientCaps
+    )

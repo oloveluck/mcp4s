@@ -12,7 +12,8 @@ and client code does not change when the transport does.
 
 Choose stdio when a host launches you, HTTP when you deploy a service, and WebSocket when you
 control both ends and want the lowest latency. Functionally they are equivalent: sampling,
-elicitation, progress, subscriptions and tasks work on all three.
+elicitation, progress, subscriptions and tasks work on all three. Each one also carries both
+protocol eras, routing every message by its shape (see [Protocol versions](protocol-versions.md)).
 
 Binding is a verb on the server (`server.stdio.run`, `server.http().resource`,
 `server.webSocket().resource`) and on the client (`client.stdio(...)`, `client.http(...)`,
@@ -61,7 +62,16 @@ Two details are worth knowing because they shape behaviour you can observe:
   broadcasting. A client that drops the connection cancels the handler.
 - *Streams are primed and kept alive.* The first SSE event carries an id and empty data so clients
   learn the id scheme; idle streams receive a comment every `keepAliveInterval` so proxies do not
-  close them. Resumption with `Last-Event-ID` is not implemented.
+  close them. The client sends `Last-Event-ID` when it reopens a stream; the server does not
+  replay missed events yet.
+
+A 2026-07-28 request needs no session. The server checks the standard headers against the body
+(`Mcp-Method`, `Mcp-Name` for calls that name a target, `MCP-Protocol-Version` against the
+`_meta` version, and `Mcp-Param-*` for tool arguments annotated with `x-mcp-header`). A mismatch
+is `400` with `-32020`, an unsupported version is `400` with `-32022`, and an unknown or removed
+method is `404`. A reply is plain JSON unless the handler emits notifications first; then it is
+an SSE stream that ends with the reply. `subscriptions/listen` holds its stream open until the
+client closes it.
 
 Security: a server bound to localhost rejects requests whose `Host` or `Origin` is not local
 (`403`), which defeats DNS rebinding. Deployed servers add authentication and CORS as ordinary

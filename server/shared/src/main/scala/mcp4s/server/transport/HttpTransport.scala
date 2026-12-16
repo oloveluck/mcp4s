@@ -17,7 +17,8 @@
 package mcp4s.server.transport
 
 import cats.data.EitherT
-import cats.effect.{Async, Resource as CatsResource}
+import cats.effect.{Async, Deferred, Resource as CatsResource}
+import cats.effect.std.Queue
 import cats.effect.syntax.spawn.*
 import cats.syntax.all.*
 import fs2.Stream
@@ -60,13 +61,25 @@ final case class HttpConfig(
     /** Session configuration for timeout, queue sizes, etc. */
     sessionConfig: SessionConfig = SessionConfig.default,
     allowedOrigins: Set[String] = Set.empty,
-    keepAliveInterval: FiniteDuration = 30.seconds
+    keepAliveInterval: FiniteDuration = 30.seconds,
+    /** How requests of the stateless revision (2026-07-28) are served. */
+    stateless: StatelessConfig = StatelessConfig.default
 )
 
 object HttpConfig:
   val default: HttpConfig = HttpConfig()
 
-/** Streamable HTTP transport for MCP servers (spec 2025-11-25).
+/** Streamable HTTP transport for MCP servers, serving both protocol eras on one endpoint.
+  *
+  * Requests of the stateless revision (2026-07-28: they carry `io.modelcontextprotocol/...` request
+  * metadata, or use a method only it defines) are served without a session by a
+  * [[mcp4s.server.StatelessHandler]], after validating the `MCP-Protocol-Version`, `Mcp-Method`,
+  * `Mcp-Name` and `Mcp-Param-*` headers against the body. Each is answered with a single JSON
+  * object, or with an SSE stream when it emits progress or log notifications first;
+  * `subscriptions/listen` is answered with a long-lived SSE stream. Malformed metadata and the
+  * revision's own errors are `400`, unknown methods `404`.
+  *
+  * Everything else follows the handshake-based revisions (2025-11-25 and earlier):
   *
   *   - `POST /{path}`: one JSON-RPC message per request. Requests are answered with an SSE stream
   *     when the client accepts `text/event-stream` (carrying related notifications and
@@ -170,7 +183,10 @@ object HttpTransport:
             )
           )(_.shutdown)
           .map(Sessions.stateless(_))
-    sessions.map(new Routes[F](_, config, summon[Tracer[F]]).routes)
+    for
+      s         <- sessions
+      stateless <- StatelessHandler[F](server, config.stateless)
+    yield new Routes[F](s, stateless, server, config, summon[Tracer[F]]).routes
 
   /** Start an HTTP server for the given MCP server.
     *
@@ -218,9 +234,13 @@ object HttpTransport:
         def get(id: SessionId): F[Option[HttpSession[F]]] = Async[F].pure(Some(single))
         def remove(id: SessionId): F[Unit]                = Async[F].unit
 
-  private class Routes[F[_]](sessions: Sessions[F], config: HttpConfig, tracer: Tracer[F])(using
-      F: Async[F]
-  ):
+  private class Routes[F[_]](
+      sessions: Sessions[F],
+      stateless: StatelessHandler[F],
+      server: Server[F],
+      config: HttpConfig,
+      tracer: Tracer[F]
+  )(using F: Async[F]):
     private val dsl = new Http4sDsl[F] {}
     import dsl.*
 
@@ -255,8 +275,10 @@ object HttpTransport:
           ).asJson
         )
       else
-        req.headers.get(ProtocolVersionHeaderName).map(_.head.value) match
-          case Some(version) if !McpVersion.isSupported(version) =>
+        req.headers.get(ProtocolVersionHeaderName).map(_.head.value.trim) match
+          // A POST is checked once its era is known: a modern request answers an unsupported
+          // version with UnsupportedProtocolVersionError carrying its id.
+          case Some(version) if method != "POST" && !McpVersion.isSupported(version) =>
             BadRequest(
               JsonRpcErrorResponse(
                 RequestId.NullId,
@@ -287,12 +309,17 @@ object HttpTransport:
           json.as[JsonRpcMessage] match
             case Left(err) =>
               BadRequest(errorBody(RequestId.NullId, JsonRpcError.invalidRequest(err.getMessage)))
+            case Right(request: JsonRpcRequest) if isModern(req, request) =>
+              handleModern(req, request, span)
             case Right(message) =>
-              resolveSession(req, message).flatMap {
-                case Left(response) => response.pure[F]
-                case Right(session) =>
-                  dispatch(req, session, message, span).map(withSessionHeader(session))
-              }
+              unsupportedVersion(req) match
+                case Some(response) => response
+                case None           =>
+                  resolveSession(req, message).flatMap {
+                    case Left(response) => response.pure[F]
+                    case Right(session) =>
+                      dispatch(req, session, message, span).map(withSessionHeader(session))
+                  }
       }
 
     /** Find (or, for `initialize`, create) the session a POST belongs to. */
@@ -361,6 +388,193 @@ object HttpTransport:
           Stream.bracket(run.start)(_.cancel) >> events(stream)
         }
       Ok(body, `Content-Type`(SseMediaType))
+
+    // === Stateless revision (2026-07-28) ===
+
+    private def headerValue(req: Request[F], name: String): Option[String] =
+      req.headers.get(CIString(name)).map(_.head.value.trim)
+
+    private def isModern(req: Request[F], request: JsonRpcRequest): Boolean =
+      StatelessHandler.isModern(request) ||
+        headerValue(req, McpHeaders.ProtocolVersion).exists(McpVersion.isModern)
+
+    private def unsupportedVersion(req: Request[F]): Option[F[Response[F]]] =
+      headerValue(req, McpHeaders.ProtocolVersion).filterNot(McpVersion.isSupported).map { v =>
+        BadRequest(
+          errorBody(
+            RequestId.NullId,
+            JsonRpcError.invalidRequest(
+              s"Unsupported MCP-Protocol-Version: $v (supported: ${McpVersion.Supported.mkString(", ")})"
+            )
+          )
+        )
+      }
+
+    private def handleModern(
+        req: Request[F],
+        request: JsonRpcRequest,
+        span: Span[F]
+    ): F[Response[F]] =
+      validateHeaders(req, request).flatMap {
+        case Some(mismatch) =>
+          respond(
+            JsonRpcErrorResponse(request.id, McpError.toJsonRpcError(mismatch)),
+            StatelessHandler.HttpStatus.BadRequest,
+            span
+          )
+        case None => runModern(req, request, span)
+      }
+
+    /** Run a modern request. Its response is a single JSON object unless the handler emits a
+      * notification (progress, log) before finishing: then it becomes an SSE stream carrying the
+      * notifications and the response. The handler runs in a fiber that a client disconnect
+      * cancels.
+      */
+    private def runModern(req: Request[F], request: JsonRpcRequest, span: Span[F]): F[Response[F]] =
+      val sse = acceptsSSE(req)
+      for
+        queue     <- Queue.unbounded[F, Option[JsonRpcMessage]]
+        streaming <- Deferred[F, Unit]
+        outcome   <- Deferred[F, StatelessHandler.Outcome[F]]
+        emit = (m: JsonRpcMessage) =>
+          if sse then streaming.complete(()) *> queue.offer(Some(m)) else F.unit
+        fiber <- stateless
+          .handle(request, emit)
+          .flatTap(outcome.complete)
+          .flatMap {
+            case StatelessHandler.Outcome.Reply(msg, _) =>
+              queue.offer(Some(msg)) *> queue.offer(None)
+            case StatelessHandler.Outcome.Listen(_, _) => F.unit
+          }
+          .start
+        raced <- F.race(streaming.get, outcome.get)
+        // Both can finish together: once any notification is queued, the reply must follow it on
+        // the stream rather than replace it with a bare JSON body.
+        started <- streaming.tryGet
+        first = raced match
+          case Right(StatelessHandler.Outcome.Reply(_, _)) if started.isDefined => Left(())
+          case other                                                            => other
+        response <- first match
+          case Right(StatelessHandler.Outcome.Reply(msg, status)) => respond(msg, status, span)
+          case Right(StatelessHandler.Outcome.Listen(_, notifications)) =>
+            span.addAttribute(Attribute("http.status_code", 200L)) *>
+              Ok(
+                sseOf(notifications, keepAlive = true).onFinalize(fiber.cancel),
+                `Content-Type`(SseMediaType),
+                Header.Raw(CIString("X-Accel-Buffering"), "no")
+              )
+          case Left(_) =>
+            span.addAttribute(Attribute("http.status_code", 200L)) *>
+              Ok(
+                sseOf(Stream.fromQueueNoneTerminated(queue), keepAlive = false)
+                  .onFinalize(fiber.cancel),
+                `Content-Type`(SseMediaType),
+                Header.Raw(CIString("X-Accel-Buffering"), "no")
+              )
+      yield response
+
+    private def respond(
+        message: JsonRpcMessage,
+        status: StatelessHandler.HttpStatus,
+        span: Span[F]
+    ): F[Response[F]] =
+      val body = message.asJson
+      status match
+        case StatelessHandler.HttpStatus.Ok =>
+          span.addAttribute(Attribute("http.status_code", 200L)) *>
+            Ok(body, `Content-Type`(MediaType.application.json))
+        case StatelessHandler.HttpStatus.BadRequest =>
+          span.addAttribute(Attribute("http.status_code", 400L)) *> BadRequest(body)
+        case StatelessHandler.HttpStatus.NotFound =>
+          span.addAttribute(Attribute("http.status_code", 404L)) *> NotFound(body)
+
+    private def sseOf(
+        messages: Stream[F, JsonRpcMessage],
+        keepAlive: Boolean
+    ): Stream[F, ServerSentEvent] =
+      val events = messages.map(m =>
+        ServerSentEvent(data = Some(m.asJson.noSpaces), eventType = Some("message"))
+      )
+      if keepAlive then
+        events.mergeHaltL(
+          Stream.awakeEvery[F](config.keepAliveInterval).as(ServerSentEvent(comment = Some("")))
+        )
+      else events
+
+    /** Check the request metadata headers against the body (SEP-2243). */
+    private def validateHeaders(req: Request[F], request: JsonRpcRequest): F[Option[McpError]] =
+      def mismatch(detail: String): Option[McpError] = Some(McpError.HeaderMismatch(detail))
+      val version                                    = headerValue(req, McpHeaders.ProtocolVersion)
+      val metaVersion = RequestMeta.parse(request.params).toOption.map(_.protocolVersion)
+      val basic: Option[McpError] =
+        version match
+          case None => mismatch(s"missing ${McpHeaders.ProtocolVersion} header")
+          case Some(v) if metaVersion.exists(_ != v) =>
+            mismatch(
+              s"${McpHeaders.ProtocolVersion} header '$v' does not match _meta protocol version '${metaVersion.get}'"
+            )
+          case _ =>
+            headerValue(req, McpHeaders.Method) match
+              case None => mismatch(s"missing ${McpHeaders.Method} header")
+              case Some(m) if m != request.method =>
+                mismatch(
+                  s"${McpHeaders.Method} header '$m' does not match body method '${request.method}'"
+                )
+              case _ => checkName(req, request)
+      basic match
+        case Some(err)                                     => F.pure(Some(err))
+        case None if request.method == McpMethod.ToolsCall => checkParams(req, request)
+        case None                                          => F.pure(None)
+
+    private def checkName(req: Request[F], request: JsonRpcRequest): Option[McpError] =
+      if !McpHeaders.NamedMethods(request.method) then None
+      else
+        val body = McpHeaders.nameOf(request.method, request.params)
+        (headerValue(req, McpHeaders.Name), body) match
+          case (None, Some(_)) =>
+            Some(McpError.HeaderMismatch(s"missing ${McpHeaders.Name} header"))
+          case (Some(raw), _) =>
+            McpHeaders.decodeValue(raw) match
+              case Left(err)                           => Some(McpError.HeaderMismatch(err))
+              case Right(name) if !body.contains(name) =>
+                Some(
+                  McpError.HeaderMismatch(
+                    s"${McpHeaders.Name} header '$name' does not match body value '${body.getOrElse("")}'"
+                  )
+                )
+              case _ => None
+          case (None, None) => None
+
+    /** `Mcp-Param-*` headers of a tool whose schema designates arguments with `x-mcp-header`. */
+    private def checkParams(req: Request[F], request: JsonRpcRequest): F[Option[McpError]] =
+      val c    = request.params.getOrElse(Json.obj()).hcursor
+      val name = c.get[String]("name").toOption
+      val args = c.downField("arguments").focus.getOrElse(Json.obj())
+      server.listTools.map { tools =>
+        val params = tools
+          .find(t => name.contains(t.name))
+          .flatMap(t => McpHeaders.params(t.inputSchema).toOption)
+          .getOrElse(Nil)
+        params.iterator
+          .flatMap { p =>
+            val argument = p.path
+              .foldLeft(Option(args))((j, k) => j.flatMap(_.hcursor.downField(k).focus))
+              .filterNot(_.isNull)
+            (headerValue(req, p.headerName), argument) match
+              case (None, Some(_)) =>
+                Some(McpError.HeaderMismatch(s"missing ${p.headerName} header"))
+              case (Some(raw), arg) =>
+                McpHeaders.decodeValue(raw) match
+                  case Left(err) => Some(McpError.HeaderMismatch(s"${p.headerName}: $err"))
+                  case Right(v) if arg.exists(a => !p.matches(v, a)) =>
+                    Some(
+                      McpError.HeaderMismatch(s"${p.headerName} header does not match the argument")
+                    )
+                  case _ => None
+              case (None, None) => None
+          }
+          .nextOption()
+      }
 
     // === GET (standalone stream) ===
 

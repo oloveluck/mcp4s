@@ -27,7 +27,7 @@ import org.http4s.{Headers, Uri}
 import org.http4s.client.websocket.{WSClient, WSFrame, WSRequest}
 import org.http4s.jdkhttpclient.JdkWSClient
 import org.typelevel.otel4s.trace.Tracer
-import mcp4s.client.{ConnectionRunner, McpClient, McpConnection}
+import mcp4s.client.{ConnectionRunner, McpClient, McpConnection, ProtocolPreference}
 import mcp4s.protocol.*
 import mcp4s.protocol.Codecs.given
 import mcp4s.transport.{McpChannel, Timeouts}
@@ -39,7 +39,9 @@ final case class WebSocketTransportConfig[F[_]](
     auth: Option[McpAuth[F]] = None,
     /** Maximum queue size for outgoing messages (bounded queue with backpressure) */
     maxQueueSize: Int = 1024,
-    timeouts: Timeouts = Timeouts.default
+    timeouts: Timeouts = Timeouts.default,
+    /** Protocol era to speak; by default discovered, falling back to an initialize session. */
+    protocol: ProtocolPreference = ProtocolPreference.default
 )
 
 /** WebSocket transport for MCP clients.
@@ -92,6 +94,8 @@ object WebSocketClientTransport:
 
       def negotiated(protocolVersion: String): F[Unit] = Async[F].unit
 
+      def toolsListed(tools: List[Tool]): F[Unit] = Async[F].unit
+
       def incoming: Stream[F, JsonRpcMessage] =
         wsConn.receiveStream
           .collect { case WSFrame.Text(text, _) => text }
@@ -113,4 +117,4 @@ object WebSocketClientTransport:
       client: McpClient[F],
       config: WebSocketTransportConfig[F]
   )(using Tracer[F]): CatsResource[F, McpConnection[F]] =
-    ConnectionRunner.run(client, apply(config), config.timeouts, summon[Tracer[F]])
+    ConnectionRunner.run(client, apply(config), config.timeouts, summon[Tracer[F]], config.protocol)

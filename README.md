@@ -14,9 +14,9 @@ Add to your `build.sbt`:
 
 ```scala
 libraryDependencies ++= Seq(
-  "io.github.oloveluck" %%% "mcp4s-core" % "0.3.1",
-  "io.github.oloveluck" %%% "mcp4s-server" % "0.3.1", // for servers
-  "io.github.oloveluck" %%% "mcp4s-client" % "0.3.1"  // for clients
+  "io.github.oloveluck" %%% "mcp4s-core" % "0.4.0",
+  "io.github.oloveluck" %%% "mcp4s-server" % "0.4.0", // for servers
+  "io.github.oloveluck" %%% "mcp4s-client" % "0.4.0"  // for clients
 )
 ```
 
@@ -41,6 +41,7 @@ See the [documentation site](https://oloveluck.github.io/mcp4s/getting-started.h
 sbt compile              # Compile all modules (JVM + JS + Native)
 sbt test                 # Run all tests
 sbt conformance          # Run MCP conformance tests (requires Node.js 18+)
+sbt conformanceNext      # Conformance for protocol 2026-07-28, server and client
 sbt publishLocal         # Publish locally
 
 # Target a single platform with the rootJVM / rootJS / rootNative aggregates:

@@ -76,6 +76,16 @@ trait Server[F[_]]:
   /** Get a prompt with the given arguments */
   def getPrompt(name: String, arguments: Map[String, String]): F[GetPromptResult]
 
+  /** Get a prompt with a request context, so its handler can ask the client for input. Falls back
+    * to [[getPrompt]] for prompts that need no context.
+    */
+  def getPromptWithContext(
+      name: String,
+      arguments: Map[String, String],
+      @scala.annotation.unused context: ToolContext[F]
+  ): F[GetPromptResult] =
+    getPrompt(name, arguments)
+
   // === Optional Features ===
 
   /** URIs of resources whose content changed. Each session forwards the changes its client
@@ -83,6 +93,12 @@ trait Server[F[_]]:
     * servers without subscribable resources.
     */
   def resourceChanges: Stream[F, String] = Stream.empty
+
+  /** Changes to the tool, prompt or resource lists. Delivered as `notifications/.../list_changed`
+    * to legacy sessions and to `subscriptions/listen` streams that opted in. A server that emits
+    * them should advertise `listChanged` in its capabilities.
+    */
+  def listChanges: Stream[F, ListChange] = Stream.empty
 
   /** Argument completion (`completion/complete`). Default: no suggestions. */
   def complete(@scala.annotation.unused params: CompleteParams)(using
@@ -164,8 +180,28 @@ object Server:
     /** Create a new server with different info. */
     def withInfo(newInfo: ServerInfo): Server[F] =
       new Server[F]:
-        export server.{callToolWithContext as _, info as _, *}
-        val info: ServerInfo = newInfo
+        export server.{
+          callToolWithContext as _,
+          complete as _,
+          getPromptWithContext as _,
+          info as _,
+          instructions as _,
+          listChanges as _,
+          resourceChanges as _,
+          *
+        }
+        val info: ServerInfo                            = newInfo
+        override def instructions: Option[String]       = server.instructions
+        override def resourceChanges: Stream[F, String] = server.resourceChanges
+        override def listChanges: Stream[F, ListChange] = server.listChanges
+        override def complete(params: CompleteParams)(using cats.Applicative[F]): F[Completion] =
+          server.complete(params)
+        override def getPromptWithContext(
+            name: String,
+            arguments: Map[String, String],
+            context: ToolContext[F]
+        ): F[GetPromptResult] =
+          server.getPromptWithContext(name, arguments, context)
         // Not exportable (concrete in the trait, and export forwarders are final);
         // delegate explicitly so a context-aware underlying server keeps its context.
         override def callToolWithContext(
@@ -242,8 +278,20 @@ final private class ComposedServer[F[_]: Concurrent](
       right.getPrompt(name, arguments)
     }
 
+  override def getPromptWithContext(
+      name: String,
+      arguments: Map[String, String],
+      context: ToolContext[F]
+  ): F[GetPromptResult] =
+    left.getPromptWithContext(name, arguments, context).recoverWith {
+      case McpError.PromptNotFound(_) => right.getPromptWithContext(name, arguments, context)
+    }
+
   override def resourceChanges: Stream[F, String] =
     left.resourceChanges.merge(right.resourceChanges)
+
+  override def listChanges: Stream[F, ListChange] =
+    left.listChanges.merge(right.listChanges)
 
   override def complete(params: CompleteParams)(using cats.Applicative[F]): F[Completion] =
     left.complete(params).flatMap { c =>
@@ -258,7 +306,10 @@ final private class ComposedServer[F[_]: Concurrent](
       logging = l.logging.orElse(r.logging),
       completions = l.completions.orElse(r.completions),
       tasks = l.tasks.orElse(r.tasks),
-      experimental = mergeExperimental(l.experimental, r.experimental)
+      experimental = mergeExperimental(l.experimental, r.experimental),
+      extensions = (l.extensions, r.extensions) match
+        case (Some(le), Some(re)) => Some(re ++ le)
+        case (le, re)             => le.orElse(re)
     )
 
   private def mergeExperimental(l: Option[Json], r: Option[Json]): Option[Json] =
@@ -335,6 +386,15 @@ final private class DeclarativeServer[F[_]: Concurrent](
       .getOrElseF(
         Concurrent[F].raiseError(McpError.PromptNotFound(name))
       )
+
+  override def getPromptWithContext(
+      name: String,
+      arguments: Map[String, String],
+      context: ToolContext[F]
+  ): F[GetPromptResult] =
+    prompts
+      .getWithContext(name, arguments, context)
+      .getOrElseF(Concurrent[F].raiseError(McpError.PromptNotFound(name)))
 
   override def resourceChanges: Stream[F, String] = resources.changes
 

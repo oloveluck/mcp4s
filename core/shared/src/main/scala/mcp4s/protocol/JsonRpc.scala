@@ -43,6 +43,19 @@ object JsonRpcErrorCode:
   /** MCP: the request was cancelled before a response was produced. */
   val RequestCancelled: Int = -32800
 
+  /** MCP 2026-07-28: HTTP headers disagree with the request body, or a required one is missing. */
+  val HeaderMismatch: Int = -32020
+
+  /** MCP 2026-07-28: the request needs a client capability the client did not declare. */
+  val MissingRequiredClientCapability: Int = -32021
+
+  /** MCP 2026-07-28: the requested protocol version is not supported. */
+  val UnsupportedProtocolVersion: Int = -32022
+
+  /** Codes defined by the 2026-07-28 revision. A client seeing one knows the server is modern. */
+  val Modern: Set[Int] =
+    Set(HeaderMismatch, MissingRequiredClientCapability, UnsupportedProtocolVersion)
+
 /** JSON-RPC 2.0 error object */
 final case class JsonRpcError(
     code: Int,

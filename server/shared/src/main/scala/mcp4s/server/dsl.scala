@@ -145,6 +145,25 @@ object dsl:
   extension [I](e: PromptEndpoint[I])
     /** Attach an effectful handler receiving the decoded prompt input. */
     def handle[F[_]: Concurrent](f: I => F[GetPromptResult]): Prompts[F] =
+      routes[F]((i, _) => f(i))
+
+    /** Attach a handler that also receives the request context, to ask the client for input
+      * (elicitation, sampling, roots) while building the prompt. Without a context (a direct
+      * `Prompts#get`) the handler sees a context that supports none of these.
+      */
+    def handleWith[F[_]: Concurrent](f: (I, ToolContext[F]) => F[GetPromptResult]): Prompts[F] =
+      routes[F] { (i, ctx) =>
+        f(
+          i,
+          ctx.getOrElse(
+            ToolContext.minimal[F](SamplingRequester.unsupported[F], RequestId.NullId)
+          )
+        )
+      }
+
+    private def routes[F[_]: Concurrent](
+        f: (I, Option[ToolContext[F]]) => F[GetPromptResult]
+    ): Prompts[F] =
       val prompt = e.toPrompt
       new Prompts[F]:
         def list: F[List[Prompt]] = Applicative[F].pure(List(prompt))
@@ -158,15 +177,27 @@ object dsl:
               .matching(PromptCodec.candidates(e.inputSchema, argument.name), argument.value)
               .pure[F]
           else Completion.empty.pure[F]
-        def get(name: String, args: Map[String, String]): OptionT[F, GetPromptResult] =
+        private def run(
+            name: String,
+            args: Map[String, String],
+            ctx: Option[ToolContext[F]]
+        ): OptionT[F, GetPromptResult] =
           if name == e.name then
             PromptCodec.decode(e.inputSchema, args) match
-              case Right(i)  => OptionT.liftF(f(i))
+              case Right(i)  => OptionT.liftF(f(i, ctx))
               case Left(err) =>
                 OptionT.liftF(
                   Concurrent[F].raiseError(McpError.InvalidPromptArguments(e.name, err))
                 )
           else OptionT.none[F, GetPromptResult]
+        def get(name: String, args: Map[String, String]): OptionT[F, GetPromptResult] =
+          run(name, args, None)
+        override def getWithContext(
+            name: String,
+            args: Map[String, String],
+            context: ToolContext[F]
+        ): OptionT[F, GetPromptResult] =
+          run(name, args, Some(context))
 
   extension (e: PromptEndpoint[Unit])
 

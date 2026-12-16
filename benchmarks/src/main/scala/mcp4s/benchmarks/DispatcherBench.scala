@@ -68,7 +68,7 @@ class DispatcherBench:
 
     // Drive the initialize handshake so tools/call is accepted.
     val initParams = InitializeParams(
-      McpVersion.Current,
+      McpVersion.LatestLegacy,
       ClientCapabilities(),
       ClientInfo("bench-client", "1.0.0")
     )

@@ -17,8 +17,11 @@
 package mcp4s.client
 
 import cats.effect.{Async, Ref, Resource}
+import cats.effect.std.Queue
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
+import fs2.Stream
+import io.circe.Json
 import io.circe.syntax.*
 import org.typelevel.otel4s.trace.Tracer
 import mcp4s.RequestCorrelator
@@ -33,18 +36,23 @@ import mcp4s.transport.{McpChannel, Timeouts}
   *   - routes responses to the [[RequestCorrelator]] (with a uniform request timeout),
   *   - dispatches server-initiated requests (sampling, elicitation, roots list, ping) to the
   *     [[ClientDispatcher]] and sends the answers back — on every transport, not just WebSocket,
-  *   - routes progress notifications to per-request progress handlers and every other notification
-  *     to the client's [[McpClient.onNotification]],
-  *   - performs the one initialize handshake (verifying the negotiated version), and
+  *   - routes progress notifications to per-request progress handlers, notifications tagged with a
+  *     subscription id to that `subscriptions/listen` stream, and every notification to the
+  *     client's [[McpClient.onNotification]],
+  *   - opens the connection in the era the [[ProtocolPreference]] asks for: `server/discover` for
+  *     the stateless protocol (2026-07-28), or the `initialize` handshake, and
   *   - fails all in-flight requests when the connection closes.
   */
 private[client] object ConnectionRunner:
+
+  private type Listeners[F[_]] = Ref[F, Map[RequestId, Queue[F, Option[JsonRpcMessage]]]]
 
   def run[F[_]: Async](
       client: McpClient[F],
       transport: ClientTransport[F],
       timeouts: Timeouts,
-      tracer: Tracer[F]
+      tracer: Tracer[F],
+      preference: ProtocolPreference = ProtocolPreference.default
   ): Resource[F, McpConnection[F]] =
     for
       channel          <- transport.open
@@ -53,12 +61,15 @@ private[client] object ConnectionRunner:
       progressHandlers <- Resource.eval(
         Ref.of[F, Map[RequestId, ProgressParams => F[Unit]]](Map.empty)
       )
+      listeners <- Resource.eval(
+        Ref.of[F, Map[RequestId, Queue[F, Option[JsonRpcMessage]]]](Map.empty)
+      )
 
       cleanup = correlator.cancelAll(JsonRpcError(-32000, "Connection closed", None))
 
       // Drain the channel for the lifetime of the connection.
       _ <- channel.incoming
-        .evalMap(route(_, channel, correlator, dispatcher, progressHandlers))
+        .evalMap(route(_, channel, correlator, dispatcher, progressHandlers, listeners))
         .compile
         .drain
         .guarantee(cleanup)
@@ -67,19 +78,21 @@ private[client] object ConnectionRunner:
       sendRequest = (req: JsonRpcRequest) =>
         correlator.request(req.id, timeouts.request)(channel.send(req))
       sendNotification = (notif: JsonRpcNotification) => channel.send(notif)
+      links            = Links(
+        client,
+        channel,
+        correlator.nextId,
+        sendRequest,
+        sendNotification,
+        progressHandlers,
+        listeners,
+        tracer
+      )
 
       connection <- Resource.eval(
         Async[F]
           .timeoutTo(
-            handshake(
-              client,
-              channel,
-              correlator.nextId,
-              sendRequest,
-              sendNotification,
-              progressHandlers,
-              tracer
-            ),
+            open(links, preference),
             timeouts.init,
             cleanup *> Async[F].raiseError(
               McpError.InternalError(s"MCP initialization timed out after ${timeouts.init}")
@@ -89,17 +102,39 @@ private[client] object ConnectionRunner:
       )
     yield connection
 
+  /** Everything a handshake needs to build a connection. */
+  final private case class Links[F[_]](
+      client: McpClient[F],
+      channel: McpChannel[F],
+      nextId: F[RequestId],
+      sendRequest: JsonRpcRequest => F[Json],
+      sendNotification: JsonRpcNotification => F[Unit],
+      progressHandlers: Ref[F, Map[RequestId, ProgressParams => F[Unit]]],
+      listeners: Listeners[F],
+      tracer: Tracer[F]
+  )
+
   private def route[F[_]: Async](
       message: JsonRpcMessage,
       channel: McpChannel[F],
       correlator: RequestCorrelator[F],
       dispatcher: ClientDispatcher[F],
-      progressHandlers: Ref[F, Map[RequestId, ProgressParams => F[Unit]]]
+      progressHandlers: Ref[F, Map[RequestId, ProgressParams => F[Unit]]],
+      listeners: Listeners[F]
   ): F[Unit] =
-    message match
-      case JsonRpcResponse(id, result) => correlator.complete(id, result)
+    // A response to a subscriptions/listen request ends that stream.
+    def endListen(id: RequestId): F[Boolean] =
+      listeners.get.map(_.get(id)).flatMap {
+        case Some(q) => q.offer(Some(message)) *> q.offer(None).as(true)
+        case None    => Async[F].pure(false)
+      }
 
-      case JsonRpcErrorResponse(id, error) => correlator.fail(id, error)
+    message match
+      case JsonRpcResponse(id, result) =>
+        endListen(id).ifM(Async[F].unit, correlator.complete(id, result))
+
+      case JsonRpcErrorResponse(id, error) =>
+        endListen(id).ifM(Async[F].unit, correlator.fail(id, error))
 
       case JsonRpcNotification(McpMethod.Progress, params) =>
         params.flatMap(_.as[ProgressParams].toOption).traverse_ { p =>
@@ -107,20 +142,137 @@ private[client] object ConnectionRunner:
         }
 
       case notif: JsonRpcNotification =>
-        dispatcher.dispatch(notif).void
+        val subscription = notif.params.flatMap(
+          _.hcursor.downField("_meta").get[RequestId](McpMeta.SubscriptionId).toOption
+        )
+        val toListener = subscription.traverse_ { id =>
+          listeners.get.flatMap(_.get(id).traverse_(_.offer(Some(notif))))
+        }
+        val toClient =
+          if notif.method == McpMethod.SubscriptionsAcknowledged then Async[F].unit
+          else dispatcher.dispatch(notif).void
+        toListener *> toClient
 
       case req: JsonRpcRequest =>
         dispatcher.dispatch(req).flatMap(_.traverse_(channel.send))
 
-  private def handshake[F[_]: Async](
-      client: McpClient[F],
-      channel: McpChannel[F],
-      nextId: F[RequestId],
-      sendRequest: JsonRpcRequest => F[io.circe.Json],
-      sendNotification: JsonRpcNotification => F[Unit],
-      progressHandlers: Ref[F, Map[RequestId, ProgressParams => F[Unit]]],
-      tracer: Tracer[F]
+  /** Open the connection in the era `preference` asks for. */
+  private def open[F[_]: Async](
+      links: Links[F],
+      preference: ProtocolPreference
   ): F[McpConnection[F]] =
+    preference match
+      case ProtocolPreference.Legacy             => initialize(links)
+      case ProtocolPreference.Stateless(version) =>
+        discover(links, version).flatMap {
+          case Some(connection) => Async[F].pure(connection)
+          case None             =>
+            Async[F].raiseError(
+              McpError.ProtocolVersionMismatch(version, McpVersion.Modern.mkString(", "))
+            )
+        }
+      case ProtocolPreference.Auto =>
+        // A server that does not speak 2026-07-28 rejects server/discover (no session, unknown
+        // method, or no mutual version): open an initialize session instead.
+        discover(links, McpVersion.Latest).attempt.flatMap {
+          case Right(Some(connection)) => Async[F].pure(connection)
+          case _                       => initialize(links)
+        }
+
+  /** `server/discover` with `version`, renegotiating once on -32022. `None` when the server offers
+    * no stateless version this client supports.
+    */
+  private def discover[F[_]: Async](links: Links[F], version: String): F[Option[McpConnection[F]]] =
+    import links.*
+    def ask(v: String, renegotiated: Boolean): F[Option[(String, DiscoverResult)]] =
+      nextId.flatMap { id =>
+        val meta = RequestMeta(v, client.capabilities, Some(client.info)).asJson
+        sendRequest(JsonRpcRequest(id, McpMethod.ServerDiscover, Some(Json.obj("_meta" -> meta))))
+          .flatMap(_.as[DiscoverResult].liftTo[F])
+          .map { result =>
+            val chosen =
+              if result.supportedVersions.contains(v) then Some(v)
+              else McpVersion.Modern.find(result.supportedVersions.contains)
+            chosen.map(_ -> result)
+          }
+          .recoverWith {
+            case McpError.UnsupportedProtocolVersion(_, supported) if !renegotiated =>
+              McpVersion.Modern.find(supported.contains) match
+                case Some(other) => ask(other, renegotiated = true)
+                case None        => Async[F].pure(None)
+          }
+      }
+
+    ask(version, renegotiated = false).flatMap(_.traverse { (chosen, result) =>
+      for
+        versionRef <- Ref.of[F, String](chosen)
+        logLevel   <- Ref.of[F, Option[LogLevel]](None)
+        _          <- channel.negotiated(chosen)
+        context = McpConnection.StatelessContext[F](
+          versionRef,
+          client.capabilities,
+          client.info,
+          logLevel,
+          fulfil(client),
+          openListen(links)
+        )
+        connection <- McpConnection[F](
+          InitializeResult(
+            chosen,
+            result.capabilities,
+            result.serverInfo.getOrElse(ServerInfo("unknown", "")),
+            result.instructions
+          ),
+          nextId,
+          sendRequest,
+          sendNotification,
+          progressHandlers,
+          tracer,
+          Some(context),
+          Some(channel.toolsListed)
+        )
+      yield connection
+    })
+
+  /** Answer one input request of an input-required result with the client's handlers. */
+  private def fulfil[F[_]: Async](client: McpClient[F])(request: InputRequest): F[Json] =
+    request match
+      case InputRequest.Elicit(params) => client.elicit(params).map(_.asJson)
+      case InputRequest.Sample(params) => client.createMessage(params).map(_.asJson)
+      case InputRequest.ListRoots      => client.listRoots.map(_.asJson)
+
+  /** Send a `subscriptions/listen` request and stream every message addressed to it. Releasing the
+    * stream cancels the request.
+    */
+  private def openListen[F[_]: Async](links: Links[F])(
+      req: JsonRpcRequest
+  ): Stream[F, JsonRpcMessage] =
+    import links.*
+    val opened = for
+      queue <- Resource.eval(Queue.unbounded[F, Option[JsonRpcMessage]])
+      _     <- Resource.make(listeners.update(_ + (req.id -> queue))) { _ =>
+        listeners.update(_ - req.id) *>
+          sendNotification(
+            JsonRpcNotification(
+              McpMethod.Cancelled,
+              Some(CancelledParams(req.id, Some("Listen stream closed")).asJson)
+            )
+          ).attempt.void
+      }
+      // Over HTTP this send is the open response stream itself; elsewhere it returns at once.
+      _ <- channel
+        .send(req)
+        .handleErrorWith { err =>
+          val message = Option(err.getMessage).getOrElse(err.toString)
+          queue.offer(Some(JsonRpcErrorResponse(req.id, JsonRpcError.internalError(message)))) *>
+            queue.offer(None)
+        }
+        .background
+    yield queue
+    Stream.resource(opened).flatMap(Stream.fromQueueNoneTerminated(_))
+
+  private def initialize[F[_]: Async](links: Links[F]): F[McpConnection[F]] =
+    import links.*
     for
       initId <- nextId
       initRequest = JsonRpcRequest(
@@ -128,7 +280,7 @@ private[client] object ConnectionRunner:
         McpMethod.Initialize,
         Some(
           InitializeParams(
-            protocolVersion = McpVersion.Current,
+            protocolVersion = McpVersion.LatestLegacy,
             capabilities = client.capabilities,
             clientInfo = client.info
           ).asJson
@@ -154,6 +306,8 @@ private[client] object ConnectionRunner:
         sendRequest,
         sendNotification,
         progressHandlers,
-        tracer
+        tracer,
+        None,
+        Some(channel.toolsListed)
       )
     yield connection

@@ -1,0 +1,8 @@
+{
+  "name": "mcp4s-conformance-next",
+  "private": true,
+  "description": "Pins the pre-release MCP conformance suite that covers protocol 2026-07-28 (npm only; no git tag).",
+  "dependencies": {
+    "@modelcontextprotocol/conformance": "0.2.0-alpha.12"
+  }
+}

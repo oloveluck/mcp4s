@@ -16,6 +16,8 @@
 
 package mcp4s.protocol
 
+import io.circe.Json
+
 /** MCP-specific errors for protocol operations.
   *
   * These errors are raised during MCP operations and can be converted to/from JSON-RPC errors via
@@ -85,6 +87,22 @@ enum McpError(val message: String) extends Exception(message):
   case ToolExecutionError(name: String, detail: String)
       extends McpError(s"Tool '$name' returned an error: $detail")
 
+  /** The request asked for a protocol version the server does not implement (2026-07-28). */
+  case UnsupportedProtocolVersion(requested: String, supported: List[String])
+      extends McpError(
+        s"Unsupported protocol version: $requested (supported: ${supported.mkString(", ")})"
+      )
+
+  /** Streamable HTTP headers disagree with the body or a required one is missing (2026-07-28). */
+  case HeaderMismatch(detail: String) extends McpError(s"Header mismatch: $detail")
+
+  /** Handling the request needs client capabilities it did not declare (2026-07-28). */
+  case MissingRequiredClientCapability(required: ClientCapabilities)
+      extends McpError("Missing required client capability")
+
+  /** A multi round-trip `requestState` failed verification (tampered, expired or misapplied). */
+  case InvalidRequestState(detail: String) extends McpError(s"Invalid requestState: $detail")
+
 object McpError:
   /** Convert a JSON-RPC error to a typed McpError, preserving any `data` payload in the detail. */
   def fromJsonRpcError(error: JsonRpcError): McpError =
@@ -93,7 +111,20 @@ object McpError:
   /** Like [[fromJsonRpcError]], attributing a cancellation error to `requestId`. */
   def fromJsonRpcError(error: JsonRpcError, requestId: RequestId): McpError =
     val detail = error.data.fold(error.message)(d => s"${error.message} (data: ${d.noSpaces})")
+    def data[A: io.circe.Decoder](field: String): Option[A] =
+      error.data.flatMap(_.hcursor.get[A](field).toOption)
     error.code match
+      case JsonRpcErrorCode.UnsupportedProtocolVersion =>
+        UnsupportedProtocolVersion(
+          data[String]("requested").getOrElse(""),
+          data[List[String]]("supported").getOrElse(Nil)
+        )
+      case JsonRpcErrorCode.HeaderMismatch                  => HeaderMismatch(error.message)
+      case JsonRpcErrorCode.MissingRequiredClientCapability =>
+        import Codecs.given
+        MissingRequiredClientCapability(
+          data[ClientCapabilities]("requiredCapabilities").getOrElse(ClientCapabilities())
+        )
       case JsonRpcErrorCode.MethodNotFound   => MethodNotFound(error.message)
       case JsonRpcErrorCode.InvalidParams    => InvalidParams(detail)
       case JsonRpcErrorCode.InvalidRequest   => InvalidRequest(detail)
@@ -101,8 +132,14 @@ object McpError:
       case _                                 => InternalError(detail)
 
   def toJsonRpcError(err: McpError): JsonRpcError = err match
-    case ToolNotFound(_)               => JsonRpcError.methodNotFound(err.message)
-    case ResourceNotFound(_)           => JsonRpcError.invalidParams(err.message)
+    // Unknown tools are invalid params (spec: tools#error-handling), not an unknown method.
+    case ToolNotFound(_)       => JsonRpcError.invalidParams(err.message)
+    case ResourceNotFound(uri) =>
+      JsonRpcError(
+        JsonRpcErrorCode.InvalidParams,
+        err.message,
+        Some(io.circe.Json.obj("uri" -> io.circe.Json.fromString(uri)))
+      )
     case PromptNotFound(_)             => JsonRpcError.invalidParams(err.message)
     case InvalidToolArguments(_, _)    => JsonRpcError.invalidParams(err.message)
     case InvalidPromptArguments(_, _)  => JsonRpcError.invalidParams(err.message)
@@ -119,3 +156,24 @@ object McpError:
     case InternalError(_)          => JsonRpcError.internalError(err.message)
     case InvalidParams(_)          => JsonRpcError.invalidParams(err.message)
     case InvalidRequest(_)         => JsonRpcError.invalidRequest(err.message)
+    case InvalidRequestState(_)    => JsonRpcError.invalidParams(err.message)
+    case HeaderMismatch(_)         =>
+      JsonRpcError(JsonRpcErrorCode.HeaderMismatch, err.message, None)
+    case UnsupportedProtocolVersion(requested, supported) =>
+      JsonRpcError(
+        JsonRpcErrorCode.UnsupportedProtocolVersion,
+        "Unsupported protocol version",
+        Some(
+          Json.obj(
+            "supported" -> Json.fromValues(supported.map(Json.fromString)),
+            "requested" -> Json.fromString(requested)
+          )
+        )
+      )
+    case MissingRequiredClientCapability(required) =>
+      import Codecs.given
+      JsonRpcError(
+        JsonRpcErrorCode.MissingRequiredClientCapability,
+        err.message,
+        Some(Json.obj("requiredCapabilities" -> io.circe.syntax.EncoderOps(required).asJson))
+      )

@@ -1445,11 +1445,11 @@ class PropertySpec extends ScalaCheckSuite:
     }
   }
 
-  property("ToolNotFound produces method not found error code") {
+  property("ToolNotFound produces invalid params error code") {
     forAll(Gen.alphaStr.filter(_.nonEmpty)) { (name: String) =>
       val err     = McpError.ToolNotFound(name)
       val jsonErr = McpError.toJsonRpcError(err)
-      jsonErr.code == JsonRpcErrorCode.MethodNotFound
+      jsonErr.code == JsonRpcErrorCode.InvalidParams
     }
   }
 

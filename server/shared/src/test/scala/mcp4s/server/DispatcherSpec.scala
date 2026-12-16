@@ -229,7 +229,7 @@ class DispatcherSpec extends CatsEffectSuite:
       )
     yield response match
       case JsonRpcErrorResponse(_, error) =>
-        assertEquals(error.code, JsonRpcErrorCode.MethodNotFound)
+        assertEquals(error.code, JsonRpcErrorCode.InvalidParams)
       case _ => fail("Expected error response")
   }
 

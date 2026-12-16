@@ -66,7 +66,8 @@ class StreamableHttpSpec extends CatsEffectSuite:
 
   val initBody: Json = jsonRpc(
     McpMethod.Initialize,
-    params = InitializeParams(McpVersion.Current, ClientCapabilities(), ClientInfo("t", "1")).asJson
+    params =
+      InitializeParams(McpVersion.LatestLegacy, ClientCapabilities(), ClientInfo("t", "1")).asJson
   )
 
   def post(
@@ -101,10 +102,15 @@ class StreamableHttpSpec extends CatsEffectSuite:
 
   def connect(
       server: org.http4s.server.Server,
-      client: McpClient[IO] = DeterministicClients.simple[IO]
+      client: McpClient[IO] = DeterministicClients.simple[IO],
+      protocol: ProtocolPreference = ProtocolPreference.default
   ) =
     httpClient.flatMap(c =>
-      HttpClientTransport.connect[IO](client, HttpTransportConfig(mcpUri(server).renderString), c)
+      HttpClientTransport.connect[IO](
+        client,
+        HttpTransportConfig(mcpUri(server).renderString, protocol = protocol),
+        c
+      )
     )
 
   // === Session handling ===
@@ -256,14 +262,17 @@ class StreamableHttpSpec extends CatsEffectSuite:
 
   test("subscribed resource updates reach the client over the HTTP GET stream") {
     (Topic[IO, Unit], Ref.of[IO, List[ServerNotification]](Nil)).tupled.flatMap { (changes, seen) =>
-      serve(watchedServer(changes)).flatMap(connect(_, notifying(seen))).use { conn =>
-        for
-          _ <- IO(assert(conn.supportsResourceSubscriptions))
-          _ <- conn.subscribeResource("file:///watched")
-          _ <- awaitUpdate(changes, seen)
-          _ <- conn.unsubscribeResource("file:///watched")
-        yield ()
-      }
+      // resources/subscribe and the GET stream are session features (2025-11-25).
+      serve(watchedServer(changes))
+        .flatMap(connect(_, notifying(seen), ProtocolPreference.Legacy))
+        .use { conn =>
+          for
+            _ <- IO(assert(conn.supportsResourceSubscriptions))
+            _ <- conn.subscribeResource("file:///watched")
+            _ <- awaitUpdate(changes, seen)
+            _ <- conn.unsubscribeResource("file:///watched")
+          yield ()
+        }
     }
   }
 
@@ -274,7 +283,10 @@ class StreamableHttpSpec extends CatsEffectSuite:
         .flatMap { ws =>
           WebSocketClientTransport.connect[IO](
             notifying(seen),
-            WebSocketTransportConfig(s"ws://localhost:${ws.address.getPort}/ws")
+            WebSocketTransportConfig(
+              s"ws://localhost:${ws.address.getPort}/ws",
+              protocol = ProtocolPreference.Legacy
+            )
           )
         }
         .use { conn =>
@@ -308,21 +320,23 @@ class StreamableHttpSpec extends CatsEffectSuite:
 
   test("log messages below the level set with logging/setLevel are not sent") {
     Ref.of[IO, List[ServerNotification]](Nil).flatMap { seen =>
-      serve(loggingServer).flatMap(connect(_, notifying(seen))).use { conn =>
-        for
-          _        <- conn.callTool("chatty", Json.obj())
-          _        <- IO.sleep(100.millis)
-          all      <- seen.get
-          _        <- seen.set(Nil)
-          _        <- conn.setLogLevel(LogLevel.Warning)
-          _        <- conn.callTool("chatty", Json.obj())
-          _        <- IO.sleep(100.millis)
-          filtered <- seen.get
-        yield
-          val levels = (ns: List[ServerNotification]) =>
-            ns.collect { case ServerNotification.Log(m) => m.level }
-          assertEquals(levels(all), List(LogLevel.Debug, LogLevel.Error))
-          assertEquals(levels(filtered), List(LogLevel.Error))
+      // logging/setLevel is a session feature (2025-11-25).
+      serve(loggingServer).flatMap(connect(_, notifying(seen), ProtocolPreference.Legacy)).use {
+        conn =>
+          for
+            _        <- conn.callTool("chatty", Json.obj())
+            _        <- IO.sleep(100.millis)
+            all      <- seen.get
+            _        <- seen.set(Nil)
+            _        <- conn.setLogLevel(LogLevel.Warning)
+            _        <- conn.callTool("chatty", Json.obj())
+            _        <- IO.sleep(100.millis)
+            filtered <- seen.get
+          yield
+            val levels = (ns: List[ServerNotification]) =>
+              ns.collect { case ServerNotification.Log(m) => m.level }
+            assertEquals(levels(all), List(LogLevel.Debug, LogLevel.Error))
+            assertEquals(levels(filtered), List(LogLevel.Error))
       }
     }
   }
@@ -344,7 +358,8 @@ class StreamableHttpSpec extends CatsEffectSuite:
       .toServer
 
   test("tasks: create, poll, fetch result, list and cancel over HTTP") {
-    serve(taskServer).flatMap(connect(_)).use { conn =>
+    // Tasks are an extension this server offers only on 2025-11-25 sessions.
+    serve(taskServer).flatMap(connect(_, protocol = ProtocolPreference.Legacy)).use { conn =>
       for
         _         <- IO(assert(conn.supportsToolTasks))
         task      <- conn.callToolTask("slow", Json.obj("millis" -> 50.asJson))

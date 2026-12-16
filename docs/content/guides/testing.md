@@ -69,4 +69,8 @@ profile adapts to any server; the probes supply valid inputs. `McpBenchmark.run`
 `PerfReport` (throughput, p50/p95/p99) without a test framework.
 
 The official MCP conformance suite runs with `sbt conformance` against the example conformance
-server; it is the authority on wire-level behaviour and runs in CI.
+server; it is the authority on wire-level behaviour and runs in CI. `sbt conformanceNext` runs
+the pre-release suite that covers protocol 2026-07-28 against the same server and against the
+example `ConformanceClient`. Its expected failures (the tasks extension and OAuth) are listed in
+`conformance-next/baseline.yml`, and the run fails if one of them starts passing, so the list
+cannot go stale.
