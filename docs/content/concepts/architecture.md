@@ -111,9 +111,10 @@ is a value you `|+|` onto an existing one, and middleware is ordinary http4s mid
 Connections, subprocesses, sessions and SSE streams are `Resource`s or fibers scoped to one, so
 a client that disconnects cancels the handler serving it and nothing leaks.
 
-**The spec, and only the spec.** mcp4s implements MCP 2025-11-25 and negotiates down to
-2024-11-05 with older peers. Methods not in the spec are not offered, and the in-progress draft
-revision is not implemented until it is released.
+**The spec, and only the spec.** mcp4s implements MCP 2026-07-28 and 2025-11-25 (see
+[Protocol versions](protocol-versions.md)) and negotiates down to 2024-11-05 with older peers.
+Methods not in the spec are not offered, and the in-progress draft revision is not implemented
+until it is released.
 
 ## Modules
 
