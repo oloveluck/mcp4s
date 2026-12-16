@@ -70,7 +70,7 @@ the same server endpoint and in the same client. See the new
   bare JSON, dropping the notification; it now follows the notifications on the stream.
 - The HTTP client sends `Last-Event-ID` when it reopens a stream.
 
-## 0.3.1 - 2026-11-16
+## 0.3.1 - 2026-12-16
 
 > Although numbered as a patch, this release removes and reshapes some public API (see **Changed**
 > and the removals listed there). Treat the upgrade from 0.3.0 as source-incompatible.
