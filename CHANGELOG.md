@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 - Unreleased
+## 0.4.0 - 2026-12-16
 
 mcp4s now speaks **MCP 2026-07-28**, the stateless revision, as well as 2025-11-25. Both live on
 the same server endpoint and in the same client. See the new
