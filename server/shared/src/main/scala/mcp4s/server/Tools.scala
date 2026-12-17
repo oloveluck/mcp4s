@@ -69,6 +69,9 @@ trait Tools[F[_]]:
     */
   private[server] def handlers: Option[Map[String, (Json, ToolContext[F]) => F[ToolResult]]] = None
 
+  /** When a call to tool `name` made with the tasks extension becomes a task. */
+  def taskStart(@scala.annotation.unused name: String): TaskStart = TaskStart.Immediate
+
 object Tools:
 
   /** Create tool routes from a single tool (ignores context) */
@@ -122,7 +125,37 @@ object Tools:
           case Some(table) => OptionT(table.get(name).traverse(h => h(args, ctx)))
           case None        => x.call(name, args, ctx).orElse(y.call(name, args, ctx))
 
+      override def taskStart(name: String): TaskStart =
+        if x.taskStart(name) == TaskStart.OnRequest then TaskStart.OnRequest
+        else y.taskStart(name)
+
+  /** `tools` with tasks that start on request: called with the tasks extension, these tools first
+    * run like an ordinary call, gathering input over multi round-trip requests, and the call
+    * becomes a task when the handler calls [[ToolContext.startTask]] (or completes without becoming
+    * one).
+    */
+  def startTasksOnRequest[F[_]](tools: Tools[F]): Tools[F] =
+    new Tools[F]:
+      def list: F[List[Tool]]                                                         = tools.list
+      def call(name: String, args: Json, ctx: ToolContext[F]): OptionT[F, ToolResult] =
+        tools.call(name, args, ctx)
+      override def isEmpty: Boolean                   = tools.isEmpty
+      override def definitions: List[Tool]            = tools.definitions
+      override private[server] def handlers           = tools.handlers
+      private val names                               = tools.definitions.map(_.name).toSet
+      override def taskStart(name: String): TaskStart =
+        if names.isEmpty || names.contains(name) then TaskStart.OnRequest
+        else tools.taskStart(name)
+
   /** Semigroup instance for Tools composition via |+| */
   given [F[_]: Concurrent]: Semigroup[Tools[F]] with
     def combine(x: Tools[F], y: Tools[F]): Tools[F] =
       Tools.combine(x, y)
+
+/** When a tool call made with the tasks extension (2026-07-28) becomes a task. */
+enum TaskStart:
+  /** At once: the call answers with a task and the handler runs in the background. */
+  case Immediate
+
+  /** When the handler calls [[ToolContext.startTask]]; until then the call runs as usual. */
+  case OnRequest

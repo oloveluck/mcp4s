@@ -1,21 +1,10 @@
-# Expected failures for the 2026-07-28 conformance run (suite 0.2.0-alpha.12).
+# Expected failures for the 2026-07-28 conformance run (suite 0.2.0).
 #
-# server: the tasks extension (SEP-1686 moved tasks out of the core protocol). mcp4s offers
-#   tasks only on 2025-11-25 sessions and does not implement the extension.
 # client: authorization. mcp4s clients take a bearer token or headers (McpAuth) but do not run
 #   the OAuth flows these scenarios drive (discovery, registration, PKCE, DPoP, ...).
 #
 # Remove an entry as soon as it passes: the runner fails on unexpected passes too.
-server:
-  - tasks-lifecycle
-  - tasks-capability-negotiation
-  - tasks-wire-fields
-  - tasks-request-state-removal
-  - tasks-mrtr-input
-  - tasks-request-headers
-  - tasks-dispatch-and-envelope
-  - tasks-required-task-error
-  - tasks-mrtr-composition
+server: []
 client:
   - auth/metadata-default
   - auth/metadata-var1

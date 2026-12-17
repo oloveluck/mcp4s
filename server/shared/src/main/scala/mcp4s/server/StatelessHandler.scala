@@ -16,8 +16,8 @@
 
 package mcp4s.server
 
-import cats.effect.{Async, Ref, Resource}
-import cats.effect.std.SecureRandom
+import cats.effect.{Async, Deferred, Ref, Resource}
+import cats.effect.std.{SecureRandom, Supervisor}
 import cats.effect.syntax.spawn.*
 import cats.syntax.all.*
 import fs2.Stream
@@ -45,12 +45,22 @@ import scala.concurrent.duration.*
   *   how long a client may take to answer an `input_required` result
   * @param identifyServer
   *   include `io.modelcontextprotocol/serverInfo` in every result's `_meta`
+  * @param taskTtl
+  *   how long a task of the tasks extension is kept after it is created (`None`: until the server
+  *   stops); a task still running when it expires is cancelled
+  * @param taskPollInterval
+  *   the polling interval suggested to clients for `tasks/get`
+  * @param maxTasks
+  *   the most tasks kept at once; a call that would create another fails
   */
 final case class StatelessConfig(
     cacheHints: CacheHints = CacheHints.default,
     requestStateKey: Option[ByteVector] = None,
     requestStateTtl: FiniteDuration = 10.minutes,
-    identifyServer: Boolean = true
+    identifyServer: Boolean = true,
+    taskTtl: Option[FiniteDuration] = Some(1.hour),
+    taskPollInterval: Option[FiniteDuration] = Some(500.millis),
+    maxTasks: Int = 10000
 )
 
 object StatelessConfig:
@@ -72,6 +82,8 @@ final class StatelessHandler[F[_]] private (
     config: StatelessConfig,
     stateKey: Array[Byte],
     changes: Topic[F, StatelessHandler.Change],
+    tasks: TaskStore[F],
+    supervisor: Supervisor[F],
     tracer: Tracer[F]
 )(using F: Async[F]):
   import StatelessHandler.*
@@ -126,11 +138,28 @@ final class StatelessHandler[F[_]] private (
           for
             name <- c.get[String]("name").liftTo[F]
             args <- c.get[Option[Json]]("arguments").map(_.getOrElse(Json.obj())).liftTo[F]
-            json <- withInputs(request, meta, emit, name, args)(ctx =>
-              server.callToolWithContext(name, args, ctx).map(_.asJson)
-            )
+            json <- callTool(request, meta, emit, name, args)
           yield json
         })
+
+      case method @ (McpMethod.TasksGet | McpMethod.TasksUpdate | McpMethod.TasksCancel)
+          if offersTasks =>
+        reply(
+          F.raiseUnless(TasksExtension.declaredBy(meta.clientCapabilities))(
+            McpError.MissingRequiredClientCapability(TasksExtension.required)
+          ) *> params.hcursor.get[String]("taskId").liftTo[F].flatMap { id =>
+            method match
+              case McpMethod.TasksGet    => tasks.get(id).map(t => complete(t.asJson, false))
+              case McpMethod.TasksCancel => tasks.cancel(id).as(complete(Json.obj(), false))
+              case _                     =>
+                params.hcursor
+                  .get[Option[Map[String, Json]]]("inputResponses")
+                  .leftMap(_ => McpError.InvalidParams("inputResponses must be an object"))
+                  .liftTo[F]
+                  .flatMap(responses => tasks.answer(id, responses.getOrElse(Map.empty)))
+                  .as(complete(Json.obj(), false))
+          }
+        )
 
       case McpMethod.ResourcesList =>
         reply(
@@ -193,16 +222,20 @@ final class StatelessHandler[F[_]] private (
 
       // Includes everything the stateless revision removed: initialize, ping,
       // logging/setLevel, resources/subscribe and resources/unsubscribe, and the tasks methods
-      // (now an extension this server does not offer on the stateless protocol).
+      // the extension dropped (tasks/result, tasks/list) or a server without tasks.
       case other => McpError.MethodNotFound(other).raiseError[F, Outcome[F]]
 
-  /** The `server/discover` result. Tasks moved out of the core protocol, so they are not advertised
-    * here.
+  /** Whether the server has tools that can run as tasks, and so offers the tasks extension. */
+  private def offersTasks: Boolean = server.capabilities.tasks.isDefined
+
+  /** The `server/discover` result. Tasks moved out of the core protocol into an extension, which is
+    * advertised under `extensions` instead of `tasks`.
     */
   def discover: DiscoverResult =
+    val caps = server.capabilities.copy(tasks = None)
     DiscoverResult(
       supportedVersions = McpVersion.Supported,
-      capabilities = server.capabilities.copy(tasks = None),
+      capabilities = if offersTasks then TasksExtension.offer(caps) else caps,
       serverInfo = Some(server.info),
       instructions = server.instructions
     )
@@ -211,6 +244,12 @@ final class StatelessHandler[F[_]] private (
 
   /** Mark a result `complete` and add the server's identity and, if cacheable, caching hints. */
   private def complete(result: Json, cacheable: Boolean): Json =
+    envelope(result, ResultType.Complete, cacheable)
+
+  /** A `tools/call` answered with a task. */
+  private def created(task: TaskInfo): Json = envelope(task.asJson, ResultType.Task, false)
+
+  private def envelope(result: Json, resultType: ResultType, cacheable: Boolean): Json =
     val obj    = result.asObject.getOrElse(JsonObject.empty)
     val meta   = obj("_meta").flatMap(_.asObject).getOrElse(JsonObject.empty)
     val tagged =
@@ -223,7 +262,7 @@ final class StatelessHandler[F[_]] private (
           .add("ttlMs", Json.fromLong(config.cacheHints.ttlMs))
           .add("cacheScope", config.cacheHints.cacheScope.asJson)
       else withMeta
-    Json.fromJsonObject(withCache.add(ResultType.Field, (ResultType.Complete: ResultType).asJson))
+    Json.fromJsonObject(withCache.add(ResultType.Field, resultType.asJson))
 
   private def failure(id: RequestId, err: Throwable): Outcome[F] =
     val error = err match
@@ -245,6 +284,21 @@ final class StatelessHandler[F[_]] private (
       target: String,
       arguments: Json
   )(body: ToolContext[F] => F[Json]): F[Json] =
+    round(request, meta, emit, target, arguments, F.unit).flatMap { r =>
+      body(r.ctx).attempt.flatMap(r.finish)
+    }
+
+  /** One round of a multi round-trip request: a context answering from the client's answers, and
+    * how to turn the handler's outcome into the round's result.
+    */
+  private def round(
+      request: JsonRpcRequest,
+      meta: RequestMeta,
+      emit: JsonRpcMessage => F[Unit],
+      target: String,
+      arguments: Json,
+      onStartTask: F[Unit]
+  ): F[Round[F]] =
     val params  = request.params.getOrElse(Json.obj()).hcursor
     val binding = RequestState.binding(request.method, target, arguments)
     for
@@ -262,16 +316,99 @@ final class StatelessHandler[F[_]] private (
             .InvalidParams("inputResponses must be an object")
             .raiseError[F, Map[String, Json]]
         case Some(j) => j.asObject.get.toMap.pure[F]
-      ctx    <- InputContext.create(request.id, meta, prior ++ responses, emit)
-      result <- body(ctx).attempt
-      needed <- ctx.pending
-      json   <-
-        if needed.nonEmpty then
-          ctx.consumed.map { answered =>
-            val state = RequestState(binding, now + config.requestStateTtl.toMillis, answered)
-            InputRequiredResult(Some(needed), Some(RequestState.encode(state, stateKey))).asJson
+      ctx <- InputContext.create(request.id, meta, prior ++ responses, emit, tasks, onStartTask)
+    yield Round(
+      ctx,
+      result =>
+        ctx.pending.flatMap { needed =>
+          if needed.nonEmpty then
+            ctx.consumed.map { answered =>
+              val state = RequestState(binding, now + config.requestStateTtl.toMillis, answered)
+              InputRequiredResult(Some(needed), Some(RequestState.encode(state, stateKey))).asJson
+            }
+          else result.liftTo[F].map(complete(_, cacheable = false))
+        }
+    )
+
+  // === Tasks ===
+
+  /** `tools/call`: as a task when the tool and the client's request both allow it, otherwise as an
+    * ordinary (possibly multi round-trip) call.
+    */
+  private def callTool(
+      request: JsonRpcRequest,
+      meta: RequestMeta,
+      emit: JsonRpcMessage => F[Unit],
+      name: String,
+      args: Json
+  ): F[Json] =
+    val run: ToolContext[F] => F[Json] = ctx =>
+      server.callToolWithContext(name, args, ctx).map(_.asJson)
+    val declared = TasksExtension.declaredBy(meta.clientCapabilities)
+    val support  =
+      if offersTasks then
+        server.listTools.map(_.find(_.name == name).fold(TaskSupport.Forbidden)(_.taskSupport))
+      else TaskSupport.Forbidden.pure[F]
+    support.flatMap {
+      case TaskSupport.Forbidden             => withInputs(request, meta, emit, name, args)(run)
+      case TaskSupport.Required if !declared =>
+        McpError.MissingRequiredClientCapability(TasksExtension.required).raiseError[F, Json]
+      case _ if !declared => withInputs(request, meta, emit, name, args)(run)
+      case _              =>
+        server.taskStart(name) match
+          case TaskStart.Immediate =>
+            for
+              task <- tasks.create
+              r    <- round(request, meta, emit, name, args, F.unit)
+              _    <- r.ctx.becomeTask(task.taskId)
+              _    <- runAsTask(r.ctx, run, _ => F.unit)
+            yield created(task)
+          case TaskStart.OnRequest => runUntilTask(request, meta, emit, name, args, run)
+    }
+
+  /** Run the handler in the background. Its outcome settles the task the context has become by
+    * then, or is handed to `untasked` if it never became one.
+    */
+  private def runAsTask(
+      ctx: InputContext[F],
+      run: ToolContext[F] => F[Json],
+      untasked: Either[Throwable, Json] => F[Unit]
+  ): F[F[Unit]] =
+    supervisor
+      .supervise(run(ctx).attempt.flatMap { outcome =>
+        ctx.taskId.flatMap {
+          case Some(id) => tasks.settle(id, outcome)
+          case None     => untasked(outcome)
+        }
+      })
+      .flatTap(fiber => ctx.taskId.flatMap(_.traverse_(tasks.attach(_, fiber.cancel))))
+      .map(_.cancel)
+
+  /** A call to a tool whose task starts on request: an ordinary round, unless the handler calls
+    * `startTask` first, which answers the call with a task while the handler carries on.
+    */
+  private def runUntilTask(
+      request: JsonRpcRequest,
+      meta: RequestMeta,
+      emit: JsonRpcMessage => F[Unit],
+      name: String,
+      args: Json,
+      run: ToolContext[F] => F[Json]
+  ): F[Json] =
+    for
+      asked   <- Deferred[F, Unit]
+      resumed <- Deferred[F, Unit]
+      done    <- Deferred[F, Either[Throwable, Json]]
+      r       <- round(request, meta, emit, name, args, asked.complete(()) *> resumed.get)
+      stop    <- runAsTask(r.ctx, run, done.complete(_).void)
+      winner  <- F.onCancel(F.race(done.get, asked.get), stop)
+      json    <- winner match
+        case Left(outcome) => r.finish(outcome)
+        case Right(_)      =>
+          tasks.create.onError(_ => stop).flatMap { task =>
+            r.ctx.becomeTask(task.taskId) *> tasks.attach(task.taskId, stop) *>
+              resumed.complete(()).as(created(task))
           }
-        else result.liftTo[F].map(complete(_, cacheable = false))
     yield json
 
   // === Subscriptions ===
@@ -332,6 +469,12 @@ object StatelessHandler:
   /** A list change, or the URI of an updated resource. */
   private[server] type Change = Either[ListChange, String]
 
+  /** A round's context and how its handler's outcome becomes the round's result. */
+  final private case class Round[F[_]](
+      ctx: InputContext[F],
+      finish: Either[Throwable, Json] => F[Json]
+  )
+
   /** Changes buffered per listen stream before a slow reader holds up the others. */
   private val ListenBuffer = 256
 
@@ -345,16 +488,20 @@ object StatelessHandler:
       case Some(k) => k.toArray.pure[F]
       case None    => SecureRandom.javaSecuritySecureRandom[F].flatMap(_.nextBytes(32))
     for
-      stateKey <- Resource.eval(key)
-      changes  <- Resource.eval(Topic[F, Change])
-      _        <- server.listChanges
+      stateKey   <- Resource.eval(key)
+      changes    <- Resource.eval(Topic[F, Change])
+      supervisor <- Supervisor[F](await = false)
+      tasks      <- Resource.make(
+        TaskStore[F](config.taskTtl, config.taskPollInterval, config.maxTasks)
+      )(_.close)
+      _ <- server.listChanges
         .map(Left(_))
         .merge(server.resourceChanges.map(Right(_)))
         .evalMap(changes.publish1)
         .compile
         .drain
         .background
-    yield new StatelessHandler(server, config, stateKey, changes, tracer)
+    yield new StatelessHandler(server, config, stateKey, changes, tasks, supervisor, tracer)
 
   /** Whether a request uses the stateless revision: it is one of the methods that only exist there,
     * or it carries modern per-request `_meta`. Everything else belongs to a legacy session.
@@ -374,9 +521,20 @@ object StatelessHandler:
       emit: JsonRpcMessage => F[Unit],
       pendingRef: Ref[F, Map[String, InputRequest]],
       consumedRef: Ref[F, Set[String]],
-      counter: Ref[F, Int]
+      counter: Ref[F, Int],
+      tasks: TaskStore[F],
+      taskRef: Ref[F, Option[String]],
+      onStartTask: F[Unit]
   )(using F: Async[F])
       extends ToolContext[F]:
+
+    /** The task this call became, if it did. */
+    def taskId: F[Option[String]] = taskRef.get
+
+    /** From now on, input is asked for through task `id`, and notifications are dropped. */
+    def becomeTask(id: String): F[Unit] = taskRef.set(Some(id))
+
+    def startTask: F[Unit] = onStartTask
 
     def requestId: RequestId                   = reqId
     def clientCapabilities: ClientCapabilities = meta.clientCapabilities
@@ -396,17 +554,15 @@ object StatelessHandler:
         // An answer counts only if it has the shape its request's result type requires; a
         // malformed one is asked for again rather than handed to the handler.
         val (answered, missing) =
-          requests.partition((k, request) => answers.get(k).exists(isValidAnswer(request, _)))
-        consumedRef.update(_ ++ answered.keySet) *> {
-          if missing.isEmpty then answered.map((k, _) => k -> answers(k)).pure[F]
-          else pendingRef.update(_ ++ missing) *> F.raiseError(InputRequired)
+          requests.partition((k, request) => answers.get(k).exists(Answers.valid(request, _)))
+        val known = answered.map((k, _) => k -> answers(k))
+        taskRef.get.flatMap {
+          case _ if missing.isEmpty => consumedRef.update(_ ++ answered.keySet).as(known)
+          case Some(id)             => tasks.await(id, missing).map(known ++ _)
+          case None                 =>
+            consumedRef.update(_ ++ answered.keySet) *>
+              pendingRef.update(_ ++ missing) *> F.raiseError(InputRequired)
         }
-
-    private def isValidAnswer(request: InputRequest, answer: Json): Boolean =
-      request match
-        case InputRequest.Elicit(_) => answer.as[ElicitResult].isRight
-        case InputRequest.Sample(_) => answer.as[CreateMessageResult].isRight
-        case InputRequest.ListRoots => answer.as[ListRootsResult].isRight
 
     private def single[A: Decoder](prefix: String, request: InputRequest): F[A] =
       counter.getAndUpdate(_ + 1).flatMap { n =>
@@ -431,9 +587,13 @@ object StatelessHandler:
 
     def listRoots: F[ListRootsResult] = single[ListRootsResult]("roots", InputRequest.ListRoots)
 
+    /** Notifications go on the request's response stream, which a task outlives. */
+    private def notify(message: JsonRpcMessage): F[Unit] =
+      taskRef.get.flatMap(id => F.whenA(id.isEmpty)(emit(message)))
+
     def progress(value: Double, total: Option[Double]): F[Unit] =
       meta.progressToken.traverse_ { token =>
-        emit(
+        notify(
           JsonRpcNotification(
             McpMethod.Progress,
             Some(ProgressParams(token, value, total).asJson)
@@ -445,7 +605,7 @@ object StatelessHandler:
     def log(level: LogLevel, message: String, data: Option[Json]): F[Unit] =
       meta.logLevel.traverse_ { min =>
         F.whenA(level.ordinal >= min.ordinal) {
-          emit(
+          notify(
             JsonRpcNotification(
               McpMethod.LoggingMessage,
               Some(LogMessage(level, None, LogPayload(message, data)).asJson)
@@ -459,13 +619,18 @@ object StatelessHandler:
         reqId: RequestId,
         meta: RequestMeta,
         answers: Map[String, Json],
-        emit: JsonRpcMessage => F[Unit]
+        emit: JsonRpcMessage => F[Unit],
+        tasks: TaskStore[F],
+        onStartTask: F[Unit]
     ): F[InputContext[F]] =
       (
         Ref.of[F, Map[String, InputRequest]](Map.empty),
         Ref.of[F, Set[String]](Set.empty),
-        Ref.of[F, Int](0)
-      ).mapN((p, c, n) => new InputContext(reqId, meta, answers, emit, p, c, n))
+        Ref.of[F, Int](0),
+        Ref.of[F, Option[String]](None)
+      ).mapN((p, c, n, t) =>
+        new InputContext(reqId, meta, answers, emit, p, c, n, tasks, t, onStartTask)
+      )
 
   /** Ends a round early: the handler asked for input the client has not provided yet. The context
     * records what is missing, so the round ends with `input_required` even if a handler catches

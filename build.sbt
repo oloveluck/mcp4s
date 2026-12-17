@@ -1,4 +1,4 @@
-ThisBuild / tlBaseVersion    := "0.4"
+ThisBuild / tlBaseVersion    := "0.5"
 ThisBuild / organization     := "io.github.oloveluck"
 ThisBuild / organizationName := "MCP4S Contributors"
 ThisBuild / startYear        := Some(2025)
@@ -263,9 +263,8 @@ lazy val docs = project
 //   sbt "conformance --url http://h:p/mcp"   target a different server URL
 //   sbt conformanceList                      list available scenarios
 //
-// Protocol 2026-07-28 is covered by the pre-release suite (0.2.0 alphas are on npm
-// only), pinned in conformance-next/package.json with its expected failures in
-// conformance-next/baseline.yml:
+// Protocol 2026-07-28 is covered by the 0.2 suite, pinned in conformance-next/package.json
+// with its expected failures in conformance-next/baseline.yml:
 //
 //   sbt conformanceNext          server and client suites for 2026-07-28, plus the
 //                                suite's 2025-11-25 scenarios against the same builds
@@ -355,13 +354,13 @@ conformance := {
 }
 
 lazy val conformanceNext = inputKey[Unit](
-  "Run the pre-release MCP conformance suite (protocol 2026-07-28) against the examples server and client."
+  "Run the MCP conformance suite for protocol 2026-07-28 against the examples server and client."
 )
 
 def ensureConformanceNextDeps(base: File, log: sbt.util.Logger): File = {
   val dir = base / "conformance-next"
   if (!(dir / "node_modules").exists()) {
-    log.info("Installing the pre-release conformance suite (npm ci)...")
+    log.info("Installing the 2026-07-28 conformance suite (npm ci)...")
     if ((sys.process.Process(Seq("npm", "ci"), dir) ! log) != 0)
       sys.error("npm ci failed in conformance-next/")
   }

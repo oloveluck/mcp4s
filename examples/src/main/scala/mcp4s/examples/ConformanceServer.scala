@@ -27,6 +27,8 @@ import mcp4s.server.*
 import mcp4s.server.transport.*
 import org.typelevel.otel4s.trace.Tracer
 
+import scala.concurrent.duration.*
+
 /** MCP Conformance Test Server
   *
   * Implements all tools, resources, and prompts required by the official MCP Conformance Test
@@ -555,6 +557,82 @@ object ConformanceServer extends IOApp.Simple:
           }
       }
 
+  // === Tasks extension fixtures (SEP-2663) ===
+
+  private def taskTool(name: String, description: String, support: TaskSupport)(
+      fields: (String, JsonSchemaProperty)*
+  )(handler: (Json, ToolContext[IO]) => IO[ToolResult]): Tools[IO] =
+    Tools.singleWithContext[IO](
+      mcp4s.protocol.Tool(
+        name,
+        Some(description),
+        JsonSchema.obj(fields*),
+        execution = Some(ToolExecution(Some(support)))
+      )
+    )(handler)
+
+  private val confirmRequest =
+    form("Please confirm", "confirm" -> JsonSchema.boolean("Confirm"))
+
+  /** Tools the tasks scenarios call. With the tasks extension each task-supporting call answers
+    * with a task at once and runs in the background; `test_tool_with_task` first asks for the
+    * user's name over multi round-trip requests, then becomes a task.
+    */
+  val taskTools: Tools[IO] =
+    Tools.singleWithContext[IO](
+      mcp4s.protocol.Tool(
+        "greet",
+        Some("Greets synchronously; never runs as a task"),
+        JsonSchema.obj("name" -> JsonSchema.string("Name to greet"))
+      )
+    )((args, _) =>
+      ok(s"Hello, ${args.hcursor.get[String]("name").getOrElse("World")}!").pure[IO]
+    ) |+|
+      taskTool("slow_compute", "Sleeps for `seconds`, then reports `label`", TaskSupport.Optional)(
+        "seconds" -> JsonSchema.number("Seconds to work"),
+        "label"   -> JsonSchema.string("Label to report")
+      ) { (args, _) =>
+        val seconds = args.hcursor.get[Double]("seconds").getOrElse(0.0)
+        val label   = args.hcursor.get[String]("label").getOrElse("")
+        IO.sleep((seconds * 1000).toLong.millis).as(ok(s"Computed $label after ${seconds}s"))
+      } |+|
+      taskTool("failing_job", "Ends with a tool error", TaskSupport.Required)() { (_, _) =>
+        IO.sleep(1.second).as(ToolResult.error("failing_job failed as designed"))
+      } |+|
+      taskTool("protocol_error_job", "Ends with a protocol error", TaskSupport.Optional)() {
+        (_, _) =>
+          IO.sleep(200.millis) *>
+            IO.raiseError(McpError.InternalError("protocol_error_job failed as designed"))
+      } |+|
+      taskTool("confirm_delete", "Asks for confirmation before deleting", TaskSupport.Optional)(
+        "filename" -> JsonSchema.string("File to delete")
+      ) { (args, ctx) =>
+        val file = args.hcursor.get[String]("filename").getOrElse("")
+        ctx.inputs(Map("confirm" -> confirmRequest)).map { in =>
+          val confirmed =
+            in("confirm").hcursor.downField("content").get[Boolean]("confirm").getOrElse(false)
+          ok(if confirmed then s"Deleted $file" else s"Kept $file")
+        }
+      } |+|
+      taskTool("multi_input", "Asks two questions at once", TaskSupport.Optional)() { (_, ctx) =>
+        ctx
+          .inputs(Map("first" -> confirmRequest, "second" -> confirmRequest))
+          .map(in => ok(s"Received ${in.keys.toList.sorted.mkString(", ")}"))
+      } |+|
+      Tools.startTasksOnRequest(
+        taskTool(
+          "test_tool_with_task",
+          "Asks for a name, then continues as a task",
+          TaskSupport.Required
+        )() { (_, ctx) =>
+          for
+            in <- ctx.inputs(Map("user_name" -> nameRequest))
+            _  <- ctx.startTask
+            _  <- IO.sleep(200.millis)
+          yield ok(s"Hello, ${field(in("user_name"), "name")}!")
+        }
+      )
+
   /** Wraps the declarative server with tool and prompt lists that grow when the trigger tools run,
     * so the list-changed notifications describe real changes.
     */
@@ -600,6 +678,8 @@ object ConformanceServer extends IOApp.Simple:
         else base.callTool(name, arguments)
       }
 
+    override def taskStart(tool: String): TaskStart = base.taskStart(tool)
+
     override def callToolWithContext(name: String, arguments: Json, context: ToolContext[IO]) =
       trigger(name).getOrElse {
         if name.startsWith("test_dynamic_tool_") then ok(name).pure[IO]
@@ -632,7 +712,7 @@ object ConformanceServer extends IOApp.Simple:
   val baseServer: Server[IO] =
     Server.from[IO](
       ServerInfo("mcp-conformance-test-server", "1.0.0"),
-      allTools |+| jsonSchemaTool |+| inputRequiredTools |+| statelessTools,
+      allTools |+| jsonSchemaTool |+| inputRequiredTools |+| statelessTools |+| taskTools,
       allResources,
       allPrompts |+| inputRequiredPrompts
     )

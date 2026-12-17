@@ -96,6 +96,13 @@ trait ToolContext[F[_]]:
   /** The capabilities the client declared: per request in 2026-07-28, at `initialize` before. */
   def clientCapabilities: ClientCapabilities
 
+  /** Continue as a task. For a tool whose tasks start on request ([[TaskStart.OnRequest]]), called
+    * with the tasks extension: the call answers with a task at this point, and the rest of the
+    * handler runs in the background, asking for further input through the task. Anywhere else this
+    * does nothing.
+    */
+  def startTask: F[Unit]
+
 object ToolContext:
 
   /** Create a context whose `inputs` are answered one request at a time through the given
@@ -129,6 +136,7 @@ object ToolContext:
         progressFn(token, prog, total)
       def log(level: LogLevel, message: String, data: Option[Json]): F[Unit] =
         loggingFn(level, message, data)
+      def startTask: F[Unit] = F.unit
 
   /** Create a minimal tool context without progress/logging/elicitation support */
   def minimal[F[_]](sampler: SamplingRequester[F], reqId: RequestId)(using
@@ -177,3 +185,4 @@ object ToolContext:
       else F.raiseError(McpError.CapabilityNotSupported(requests.values.head.method))
     def progress(prog: Double, total: Option[Double]): F[Unit]             = F.unit
     def log(level: LogLevel, message: String, data: Option[Json]): F[Unit] = F.unit
+    def startTask: F[Unit]                                                 = F.unit

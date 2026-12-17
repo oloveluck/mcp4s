@@ -44,7 +44,7 @@ Guidance that is easy to miss:
   such as bad input or a missing record. Throw for failures that are the server's problem;
   those become JSON-RPC errors.
 - `withAnnotations(ToolAnnotations(...))` tells hosts whether a tool is read-only, destructive or
-  idempotent. `withTaskSupport` opts a long-running tool into [tasks](../concepts/server-to-client.md#tasks).
+  idempotent. `withTaskSupport` opts a long-running tool into [tasks](../concepts/server-to-client.md#tasks), on sessions and through the 2026-07-28 tasks extension.
 - Use `handleWith` only when you need the context; `handle` keeps the handler a plain function.
 
 Tools built from a `Resource` (a connection pool, an HTTP client) use `McpLifecycleTool`, which

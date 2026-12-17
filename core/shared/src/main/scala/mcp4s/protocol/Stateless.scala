@@ -61,17 +61,22 @@ final case class RequestMeta(
 enum ResultType:
   case Complete, InputRequired
 
+  /** A task was created in place of the result (the tasks extension). */
+  case Task
+
 object ResultType:
   val Field: String = "resultType"
 
   def wire(rt: ResultType): String = rt match
     case Complete      => "complete"
     case InputRequired => "input_required"
+    case Task          => "task"
 
   /** Earlier revisions omit the field, which means `complete`. Unknown values are invalid. */
   def fromWire(value: Option[String]): Either[String, ResultType] = value match
     case None | Some("complete") => Right(Complete)
     case Some("input_required")  => Right(InputRequired)
+    case Some("task")            => Right(Task)
     case Some(other)             => Left(s"Unknown resultType: $other")
 
 /** A server-to-client request embedded in an [[InputRequiredResult]]. Spec ref:

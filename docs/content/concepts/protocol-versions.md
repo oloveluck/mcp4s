@@ -16,9 +16,10 @@ own. mcp4s speaks both, on every transport, from the same server and client code
 | Log level | `logging/setLevel` | `io.modelcontextprotocol/logLevel` in each request's `_meta` |
 | Change notifications | session stream; `resources/subscribe` | a `subscriptions/listen` request, held open |
 | HTTP | `Mcp-Session-Id`, standalone GET stream | `Mcp-Method`, `Mcp-Name`, `Mcp-Param-*` headers; errors carry 4xx statuses |
-| Tasks | built in (experimental) | an extension; mcp4s offers tasks on sessions only |
+| Tasks | built in (experimental) | the `io.modelcontextprotocol/tasks` extension, opted into per request |
 
-Results also gain a `resultType` (`complete` or `input_required`; a missing one means `complete`)
+Results also gain a `resultType` (`complete`, `input_required`, or `task` when the tasks
+extension created a task; a missing one means `complete`)
 and list results carry caching hints (`ttlMs`, `cacheScope`).
 
 ## The server: one handler, both eras
@@ -81,8 +82,8 @@ Each client transport config takes a `protocol: ProtocolPreference`:
 
 - `Auto`, the default, sends `server/discover` and uses 2026-07-28 when the server offers it. A
   server that rejects discover gets an `initialize` session instead.
-- `Legacy` always opens a session. Use it when you rely on tasks, `resources/subscribe` or
-  `logging/setLevel`.
+- `Legacy` always opens a session. Use it when you rely on `resources/subscribe` or
+  `logging/setLevel`, or on the 2025-11-25 form of tasks.
 - `Stateless(version)` speaks only 2026-07-28, and fails to connect otherwise.
 
 On a stateless connection the same `McpConnection` methods work. The connection fills in `_meta`,
@@ -112,6 +113,7 @@ invalid are left out of `listTools`, as the spec requires.
 
 ## What is not covered
 
-The tasks extension is not offered on 2026-07-28, and the client does not run OAuth flows: it
-sends the bearer token or headers you configure with `McpAuth`. The conformance baseline in
-`conformance-next/baseline.yml` lists exactly those scenarios.
+The client does not run OAuth flows: it sends the bearer token or headers you configure with
+`McpAuth`. The conformance baseline in `conformance-next/baseline.yml` lists exactly those
+scenarios. Task status notifications (`notifications/tasks` on a listen stream, optional in the
+tasks extension) are not sent; clients poll `tasks/get`.
