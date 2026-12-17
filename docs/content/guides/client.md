@@ -1,15 +1,15 @@
 # Client guide
 
 A client connects to one server at a time, performs the handshake, and then calls tools, reads
-resources and gets prompts. It may also answer the server: provide roots, run sampling, prompt
-the user for elicitation, and receive notifications. All of that is configured by adding
-handlers to a builder; what you add is what the client advertises.
+resources and gets prompts. It can also respond to the server: provide roots, run sampling, ask
+the user questions (elicitation) and receive notifications. You configure all of this by adding
+handlers to a builder, and the client advertises exactly what you added.
 
 ## Building and connecting
 
 ```scala
 import mcp4s.client.mcp.*
-import mcp4s.client.syntax.*      // JVM: http(url) and webSocket(url) without a Client[F]
+import mcp4s.client.syntax.* // JVM: http(url) and webSocket(url) without a Client[F]
 import mcp4s.client.transport.*
 import mcp4s.protocol.*
 
@@ -19,35 +19,49 @@ val client = McpClientBuilder[IO](ClientInfo("my-client", "1.0.0"))
   .withRoots(Roots[IO]("file:///workspace", "Workspace"))
   .withSampling(Sampling[IO](myLlm))
 
-// each transport is a verb returning Resource[IO, McpConnection[IO]]
+// Each transport method returns a Resource[IO, McpConnection[IO]].
 val overStdio = client.stdio("node", "server.js")
 val overHttp  = client.http("http://localhost:3000/mcp")
 val overWs    = client.webSocket("ws://localhost:3000/ws")
 
-// cross-platform HTTP: bring your own http4s Client (and auth, timeouts) through the config
+// On every platform: pass your own http4s Client, and set auth and timeouts
+// in the config.
 val configured = client.http(
-  HttpTransportConfig[IO]("https://api.example.com/mcp", auth = Some(McpAuth.Bearer("token"))),
+  HttpTransportConfig[IO](
+    "https://api.example.com/mcp",
+    auth = Some(McpAuth.Bearer("token"))
+  ),
   httpClient
 )
 ```
 
-The connection is a `Resource`: acquiring it connects, releasing it ends the session (over
-HTTP, with a `DELETE`). By default the client asks the server with `server/discover` whether it
-speaks the stateless revision (2026-07-28). If not, the client runs `initialize`. Set `protocol`
-on the transport config to pin one era; see [Protocol versions](../concepts/protocol-versions.md). URLs are the full endpoint, path included. The
-no-`Client` `http` and the `webSocket` verbs are JVM-only; on JS and Native pass a platform
-`Client[F]`. Tracing is off unless a `given Tracer[IO]` is in scope.
+The connection is a `Resource`: acquiring it connects, and releasing it ends the session (over
+HTTP, with a `DELETE`). URLs are the full endpoint, including the path.
 
-## Operations
+By default, the client first sends `server/discover` to find out whether the server speaks the
+stateless revision, 2026-07-28. If it does not, the client runs `initialize`. To pin one kind of
+revision, set `protocol` on the transport config; see
+[Protocol versions](../concepts/protocol-versions.md).
+
+`http(url)` without a `Client`, and `webSocket`, are JVM-only. On Scala.js and Scala Native, pass
+a `Client[F]` for the platform. Tracing is off unless a `given Tracer[IO]` is in scope.
+
+## Calling the server
 
 ```scala
 import io.circe.Json, io.circe.syntax.*
 
+val args = Json.obj("a" -> 1.asJson, "b" -> 2.asJson)
+
 overHttp.use: conn =>
   for
-    tools   <- conn.listAllTools                     // follows pagination; listTools(cursor) for one page
-    result  <- conn.callTool("add", Json.obj("a" -> 1.asJson, "b" -> 2.asJson))
-    tracked <- conn.callTool("index", Json.obj(), p => IO.println(s"${p.progress}/${p.total}"))
+    tools   <- conn.listAllTools // all pages; listTools(cursor) reads one
+    result  <- conn.callTool("add", args)
+    tracked <- conn.callTool(
+                 "index",
+                 Json.obj(),
+                 p => IO.println(s"${p.progress}/${p.total}")
+               )
     readme  <- conn.readResource("file:///readme")
     prompt  <- conn.getPrompt("greet", Map("name" -> "Ada"))
     _       <- conn.subscribeResource("config://app")
@@ -55,17 +69,18 @@ overHttp.use: conn =>
   yield ()
 ```
 
-`conn.serverInfo`, `conn.serverCapabilities`, `conn.protocolVersion` and `conn.instructions` hold
-the handshake result; `conn.supportsTools` and friends read the capabilities for you. Every call
-is cancellable: cancelling the fiber sends `notifications/cancelled` to the server.
+After the handshake, `conn.serverInfo`, `conn.serverCapabilities`, `conn.protocolVersion` and
+`conn.instructions` hold what the server sent. `conn.supportsTools` and similar methods check the
+capabilities for you. Every call can be cancelled: cancelling its fiber sends
+`notifications/cancelled` to the server.
 
-A result with `isError` is a *tool* failure the model may react to; it is returned, not raised.
-Protocol failures are raised as `McpError`, connection failures as whatever the transport threw.
-See [Errors](../reference/errors.md).
+A result with `isError` set is a *tool* failure that the model may react to, so it is returned,
+not raised. Protocol failures are raised as `McpError`. Connection failures are raised as
+whatever the transport threw. See [Errors](../reference/errors.md).
 
 ## Typed calls
 
-With a shared `McpService` ([Services](server.md#services)), skip JSON entirely:
+With a shared `McpService` (see [Services](server.md#services)), you can skip JSON entirely:
 
 ```scala
 import mcp4s.client.TypedClient.*
@@ -73,23 +88,28 @@ import mcp4s.schema.{Schema, Tool as Endpoint}
 
 case class AddArgs(a: Double, b: Double) derives Schema
 case class AddResult(sum: Double) derives Schema
+
 val add = Endpoint("add").input[AddArgs].output[AddResult]
 
-overHttp.use(conn => conn.call(add)(AddArgs(1, 2)))   // IO[AddResult]
+overHttp.use(conn => conn.call(add)(AddArgs(1, 2))) // IO[AddResult]
 ```
 
-## Receiving from the server
+## Receiving messages from the server
 
-Progress is a per-call callback (above). Everything else the server pushes outside a request
-arrives through the notification handler as a `ServerNotification`: resource updates, list
-changes, log messages, task status. A stateless connection has no session to push on: open
-`conn.listen(filter)` for the changes you want, and the stream carries them for as long as you
-consume it. Sampling and elicitation are requests the server makes and
-your handlers answer. See [Server-to-client traffic](../concepts/server-to-client.md).
+Progress goes to a callback per call, as shown above. Everything else the server sends outside a
+request arrives at the notification handler as a `ServerNotification`: resource updates, list
+changes, log messages and task status.
+
+A stateless connection has no session for the server to push on. Instead, open
+`conn.listen(filter)` for the changes you want; the stream delivers them for as long as you
+consume it.
+
+Sampling and elicitation are requests from the server that your handlers answer. See
+[Server-to-client traffic](../concepts/server-to-client.md).
 
 ## Tasks
 
-Tasks need a session (`ProtocolPreference.Legacy`, or a server without 2026-07-28).
-`conn.callToolTask(name, args)` starts a task-augmented call and returns the task; `getTask`,
-`taskResult`, `cancelTask` and `listTasks` manage it. `conn.supportsToolTasks` tells you whether
-the server accepts them.
+Tasks need a session: use `ProtocolPreference.Legacy`, or a server that does not offer
+2026-07-28. `conn.callToolTask(name, args)` starts a task-augmented call and returns the task.
+`getTask`, `taskResult`, `cancelTask` and `listTasks` manage it, and `conn.supportsToolTasks`
+tells you whether the server accepts tasks.

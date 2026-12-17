@@ -1,39 +1,45 @@
-# Version Support
+# Version support
 
-Scala versions, JVM requirements, and dependency versions for mcp4s.
+The Scala and JVM versions, dependencies and MCP revisions this release of mcp4s supports.
 
-## Scala and Platforms
+## Scala and platforms
 
-- **Scala 3.9.0** (Scala 3 only — no Scala 2 support)
-- Cross-built for **JVM**, **Scala.js** (Node), and **Scala Native**
+- **Scala 3.9.0.** mcp4s is Scala 3 only; there is no Scala 2 build.
+- Cross-built for the **JVM**, **Scala.js** (on Node) and **Scala Native**.
 
-## JVM Requirements
+## JVM
 
-- **Java 17+** (the build targets JDK 17 via `tlJdkRelease`)
-- Tested with Eclipse Temurin
+- **Java 17 or later.** The build targets JDK 17 through `tlJdkRelease`.
+- Tested with Eclipse Temurin.
 
 ## Dependencies
 
 | Dependency | Version | Purpose |
-|-----------|---------|---------|
-| cats-effect | 3.7.1 | Async effect system |
+|---|---|---|
+| cats-effect | 3.7.1 | Effect system |
 | http4s | 0.23.34 | HTTP client and server |
 | fs2 | 3.14.0 | Streaming |
-| circe | 0.14.16 | JSON encoding/decoding |
-| otel4s | 1.1.0 | OpenTelemetry observability |
+| circe | 0.14.16 | JSON encoding and decoding |
+| otel4s | 1.1.0 | OpenTelemetry tracing |
 
-## MCP Protocol Version
+## MCP revisions
 
-mcp4s implements **MCP 2026-07-28** (the stateless revision) and **2025-11-25**, and negotiates down to 2024-11-05 with older peers (`McpVersion.Supported`). Servers answer both eras on the same endpoint; clients discover which one a server speaks and fall back to an `initialize` session. See [Protocol versions](../concepts/protocol-versions.md).
+mcp4s implements **MCP 2026-07-28** (the stateless revision) and **2025-11-25**, and negotiates
+down to 2024-11-05 with older peers (`McpVersion.Supported`). A server answers both kinds of
+revision on the same endpoint. A client discovers which one a server speaks, and falls back to an
+`initialize` session. See [Protocol versions](../concepts/protocol-versions.md).
 
 | Revision | Server | Client |
 |---|---|---|
-| 2026-07-28 | yes (tasks extension not offered) | yes (OAuth flows not implemented) |
-| 2025-11-25 | yes | yes |
-| 2025-06-18, 2025-03-26, 2024-11-05 | negotiated at `initialize` | accepted from the server |
+| 2026-07-28 | Yes, without the tasks extension | Yes, without OAuth flows |
+| 2025-11-25 | Yes | Yes |
+| 2025-06-18, 2025-03-26, 2024-11-05 | Negotiated at `initialize` | Accepted from the server |
 
-Conformance is checked in CI against the official suite: the stable 0.1.16 release (`sbt conformance`) and the 0.2.0 pre-release that covers 2026-07-28 (`sbt conformanceNext`, server and client).
+CI checks conformance against the official suites: the stable 0.1.16 release
+(`sbt conformance`), and the 0.2.0 pre-release that covers 2026-07-28 (`sbt conformanceNext`,
+for both server and client).
 
-## Build Tool
+## Build tool
 
-mcp4s builds with **sbt** and [sbt-typelevel](https://typelevel.org/sbt-typelevel/). See [Contributing](contributing.md) for setup.
+mcp4s builds with **sbt** and [sbt-typelevel](https://typelevel.org/sbt-typelevel/). See
+[Contributing](contributing.md) for setup.
