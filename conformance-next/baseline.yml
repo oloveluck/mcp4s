@@ -1,4 +1,4 @@
-# Expected failures for the 2026-07-28 conformance run (suite 0.2.0-alpha.12).
+# Expected failures for the 2026-07-28 conformance run (suite 0.2.0).
 #
 # server: the tasks extension (SEP-1686 moved tasks out of the core protocol). mcp4s offers
 #   tasks only on 2025-11-25 sessions and does not implement the extension.
