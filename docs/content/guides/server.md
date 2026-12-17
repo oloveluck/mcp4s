@@ -1,12 +1,14 @@
 # Server guide
 
-A server is assembled from three kinds of routes and bound to a transport. This page covers each
-kind, how routes compose, and the shared-endpoint pattern (services) that makes clients typed.
+A server is built from three kinds of routes and bound to a transport. This page covers each
+kind, how routes combine, and services: endpoints shared with clients so that their calls are
+typed.
 
 ## Tools
 
-A tool is an endpoint definition plus exactly one handler. The definition carries the name, the
-description and the typed input (and optionally output); the handler is one of four shapes.
+A tool is an endpoint definition plus exactly one handler. The definition holds the name, the
+description, the typed input and, optionally, a typed output. The handler comes in one of four
+shapes: `handle`, `handleWith`, `stream` and `streamWith`.
 
 ```scala
 import mcp4s.server.dsl.*
@@ -20,63 +22,83 @@ case class SearchArgs(
 case class Hits(items: List[String]) derives Schema
 
 object index:
-  def search(q: String, n: Int): IO[List[String]]      = ???
-  def stream(q: String): fs2.Stream[IO, String]        = ???
+  def search(q: String, n: Int): IO[List[String]] = ???
+  def stream(q: String): fs2.Stream[IO, String]   = ???
 
-// 1. handle: arguments in, result out
-val search = Tool.from[SearchArgs].handle[IO](a => index.search(a.query, a.limit).map(h => ok(h.mkString("\n"))))
+// handle: arguments in, result out
+val search = Tool.from[SearchArgs].handle[IO] { a =>
+  index.search(a.query, a.limit).map(hits => ok(hits.mkString("\n")))
+}
 
-// 2. .output[B]: the handler returns B, advertised as outputSchema and sent as structuredContent
-val searchTyped = Tool("search_typed").withDescription("Search, structured").input[SearchArgs].output[Hits]
-  .handleWith[IO] { (a, ctx) =>                                   // handleWith: plus the ToolContext
-    ctx.log(LogLevel.Debug, "searching") *> index.search(a.query, a.limit).map(Hits(_))
+// .output[B]: the handler returns a B, advertised as outputSchema and sent
+// as structuredContent. handleWith also receives the ToolContext.
+val searchTyped = Tool("search_typed")
+  .withDescription("Search, structured")
+  .input[SearchArgs]
+  .output[Hits]
+  .handleWith[IO] { (a, ctx) =>
+    ctx.log(LogLevel.Debug, "searching") *>
+      index.search(a.query, a.limit).map(Hits(_))
   }
 
-// 3. stream / streamWith: emit as you go; the last value is the result on the plain call path
-val searchStream = Tool("search_stream").input[SearchArgs].stream[IO](a => index.stream(a.query).map(ok(_)))
+// stream: emit results as you go; on a plain call, the last value is the result
+val searchStream = Tool("search_stream")
+  .input[SearchArgs]
+  .stream[IO](a => index.stream(a.query).map(ok(_)))
 ```
 
-Guidance that is easy to miss:
+Points that are easy to miss:
 
-- The description is the model's only guide to *when* to call the tool. Field descriptions are
-  its guide to *what* to pass. Write both.
-- Return `error("…")` (an `isError` result) for failures the model should see and may correct,
-  such as bad input or a missing record. Throw for failures that are the server's problem;
-  those become JSON-RPC errors.
+- The description is the model's only guide to *when* to call the tool, and the field
+  descriptions are its guide to *what* to pass. Write both.
+- For failures the model should see and may be able to correct, such as bad input or a missing
+  record, return `error("…")`, a result with `isError` set. Throw for failures that are the
+  server's problem; they become JSON-RPC errors.
 - `withAnnotations(ToolAnnotations(...))` tells hosts whether a tool is read-only, destructive or
-  idempotent. `withTaskSupport` opts a long-running tool into [tasks](../concepts/server-to-client.md#tasks).
-- Use `handleWith` only when you need the context; `handle` keeps the handler a plain function.
+  idempotent. `withTaskSupport` lets a long-running tool run as a
+  [task](../concepts/server-to-client.md#tasks).
+- Use `handleWith` only when you need the context. With `handle`, the handler stays a plain
+  function.
 
-Tools built from a `Resource` (a connection pool, an HTTP client) use `McpLifecycleTool`, which
-yields a `Resource[F, Tools[F]]` that acquires on start and releases on shutdown.
+For tools that depend on a `Resource`, such as a connection pool or an HTTP client, use
+`McpLifecycleTool`. It gives you a `Resource[F, Tools[F]]` that acquires the resource when the
+server starts and releases it when the server stops.
 
 ## Resources
 
-Resources are data addressed by URI. A static resource has a fixed URI; a template matches a
-URI pattern and reads whatever the client asks for.
+Resources are data addressed by URI. A static resource has a fixed URI. A template matches a URI
+pattern and reads whatever URI the client asks for.
 
 ```scala
-import mcp4s.server.dsl.{Resource, *}   // the DSL's Resource shadows cats.effect.Resource
+import mcp4s.server.dsl.{Resource, *} // the DSL's Resource, not cats.effect's
 
-def loadUser(id: String): IO[String] = ???
+def loadUser(id: String): IO[String]    = ???
 def configChanges: fs2.Stream[IO, Unit] = ???
 
-val resources =
-  Resource.text[IO]("file:///readme", "README")("Usage notes.") |+|
-    Resource.template[IO]("user://{id}", "User", "A user record")(uri => loadUser(uri.split("/").last).map(text(uri, _))) |+|
-    Resource.subscribable[IO]("config://app", "Configuration", configChanges)(uri => IO.pure(text(uri, "{}")))
+val readme = Resource.text[IO]("file:///readme", "README")("Usage notes.")
+
+val users = Resource.template[IO]("user://{id}", "User", "A user record") { uri =>
+  loadUser(uri.split("/").last).map(text(uri, _))
+}
+
+val config =
+  Resource.subscribable[IO]("config://app", "Configuration", configChanges) { uri =>
+    IO.pure(text(uri, "{}"))
+  }
+
+val resources = readme |+| users |+| config
 ```
 
-A subscribable resource makes the server advertise `resources.subscribe`; clients that subscribe
-to its URI receive `notifications/resources/updated` when the change stream emits. The stream is
-subscribed once per session, so derive it from an fs2 `Topic` or `SignallingRef`, not a
-single-consumer queue.
+A subscribable resource makes the server advertise `resources.subscribe`. Clients that subscribe
+to its URI receive `notifications/resources/updated` whenever the change stream emits. The stream
+is subscribed to once per session, so derive it from an fs2 `Topic` or `SignallingRef`, not from
+a single-consumer queue.
 
 ## Prompts
 
-Prompts are message templates. Static ones are a list of messages; parameterised ones take a
-typed input exactly like tools, except that arguments arrive as strings and are parsed by the
-schema. Enum-typed arguments get argument completion for free.
+Prompts are message templates. A static prompt is a fixed list of messages. A prompt with
+parameters takes a typed input, just like a tool, except that its arguments arrive as strings and
+the schema parses them. Arguments with an enum type get completion for free.
 
 ```scala
 enum Tone derives Schema:
@@ -84,9 +106,15 @@ enum Tone derives Schema:
 
 case class GreetArgs(name: String, tone: Tone = Tone.Casual) derives Schema
 
-val prompts =
-  Prompt("help").withDescription("How to use this server").messages[IO](user("How do I use this?")) |+|
-    Prompt.from[GreetArgs].withDescription("Greet someone").handle[IO](a => IO.pure(messages(user(s"Hello, ${a.name} (${a.tone})"))))
+val help = Prompt("help")
+  .withDescription("How to use this server")
+  .messages[IO](user("How do I use this?"))
+
+val greet = Prompt.from[GreetArgs]
+  .withDescription("Greet someone")
+  .handle[IO](a => IO.pure(messages(user(s"Hello, ${a.name} (${a.tone})"))))
+
+val prompts = help |+| greet
 ```
 
 ## Assembling and running
@@ -101,24 +129,24 @@ val server = McpServer[IO](ServerInfo("search", "1.0.0"))
   .withPrompts(prompts)
   .withInstructions("Call search before answering questions about the index.")
 
-// server.stdio.run                  stdin/stdout, for hosts that spawn the server
-// server.http().run                 Streamable HTTP, :3000/mcp
-// server.http(config).routes        raw http4s routes to embed behind your own middleware
-// server.webSocket().run            WebSocket, :3000/ws
+// server.stdio.run            stdin and stdout, for hosts that start the server
+// server.http().run           Streamable HTTP on :3000/mcp
+// server.http(config).routes  plain http4s routes, to add your own middleware
+// server.webSocket().run      WebSocket on :3000/ws
 ```
 
-`withInstructions` sets the text the server returns at `initialize` for the host's system
-prompt. Capabilities are derived from what you registered. `McpServer(...).toServer` gives the
-plain `Server[F]`, which is also what you implement directly if the DSL does not fit.
+`withInstructions` sets the text the server returns from `initialize`, which hosts add to the
+model's system prompt. Capabilities are derived from what you registered. `McpServer(...).toServer`
+returns the plain `Server[F]`, which you can also implement directly if the DSL does not fit.
 
-Servers compose: `searchServer |+| adminServer` serves both sets of routes, the left one winning
-on a name clash, with the left server's identity. Tools behind a composed server keep their
-context, so sampling and progress work through composition.
+Servers combine too: `searchServer |+| adminServer` serves the routes of both. On a name clash
+the left server's route wins, and the combined server keeps the left server's identity. Tools
+behind a combined server keep their context, so sampling and progress still work.
 
 ## Services
 
-A service declares endpoints once so that the server can be checked for completeness and the
-client can call them typed. It is the mcp4s analogue of a smithy4s service.
+A service declares a set of endpoints once. The server can then be checked for completeness, and
+clients can call the endpoints with types. It is the mcp4s counterpart of a smithy4s service.
 
 ```scala
 import mcp4s.schema.{McpService, Tool as Endpoint}
@@ -128,13 +156,22 @@ case class AddArgs(a: Double, b: Double) derives Schema
 case class AddResult(sum: Double) derives Schema
 
 object Calculator extends McpService("calculator", "1.0.0"):
-  val add = Endpoint("add").withDescription("Add two numbers").input[AddArgs].output[AddResult]
+  val add = Endpoint("add")
+    .withDescription("Add two numbers")
+    .input[AddArgs]
+    .output[AddResult]
+
   def endpoints = List(add)
+
+val calculatorRoutes = ServiceRoutes(Calculator)(
+  Calculator.add.handle[IO](a => IO.pure(AddResult(a.a + a.b)))
+)
 ```
 
-On the server, `ServiceRoutes(Calculator)(Calculator.add.handle[IO](a => IO.pure(AddResult(a.a + a.b))))`
-binds handlers and throws at construction if an endpoint is missing, duplicated or undeclared.
-On the client, `conn.call(Calculator.add)(AddArgs(1, 2))` returns an `IO[AddResult]`; an
-`isError` result becomes a raised `McpError.ToolExecutionError`, so typed calls never hand back
-a failure as a value. The wire format stays plain MCP; any other client can still call `add`
-with JSON.
+On the server, `ServiceRoutes` binds the handlers and throws at construction if an endpoint is
+missing, duplicated or not declared by the service.
+
+On the client, `conn.call(Calculator.add)(AddArgs(1, 2))` returns an `IO[AddResult]`. A result
+with `isError` set is raised as `McpError.ToolExecutionError`, so a typed call never returns a
+failure as a value. The wire format is still plain MCP, and any other client can call `add` with
+JSON.

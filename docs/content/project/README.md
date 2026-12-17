@@ -1,5 +1,5 @@
 # Project
 
-- [Contributing](contributing.md) — Development setup, code style, PR process
-- [Changelog](changelog.md) — Release history
-- [Version Support](version-support.md) — Scala versions, JVM requirements, dependencies
+- [Contributing](contributing.md): development setup, code style and the pull request process.
+- [Changelog](changelog.md): release history.
+- [Version support](version-support.md): Scala and JVM versions, dependencies and MCP revisions.

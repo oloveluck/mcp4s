@@ -19,7 +19,7 @@ object Main extends IOApp:
       title = Some("mcp4s"),
       description = Some("MCP (Model Context Protocol) for Scala"),
       language = Some("en"),
-      version = Some("0.3.0")
+      version = Some("0.4.0")
     )
     .all.themeColors(
       primary = Color.hex("d4d4d8"),
@@ -65,6 +65,7 @@ object Main extends IOApp:
       )
     )
     .site.mainNavigation(depth = 3)
+    .site.internalCSS(Root / "css")
     .build
 
   def run(args: List[String]): IO[ExitCode] =
