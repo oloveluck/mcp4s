@@ -28,7 +28,7 @@ mcp4s implements **MCP 2026-07-28** (the stateless revision) and **2025-11-25**,
 
 | Revision | Server | Client |
 |---|---|---|
-| 2026-07-28 | yes (tasks extension not offered) | yes (OAuth flows not implemented) |
+| 2026-07-28 | yes, with the tasks extension | yes, with the tasks extension (OAuth flows not implemented) |
 | 2025-11-25 | yes | yes |
 | 2025-06-18, 2025-03-26, 2024-11-05 | negotiated at `initialize` | accepted from the server |
 

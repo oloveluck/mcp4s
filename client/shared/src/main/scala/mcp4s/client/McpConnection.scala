@@ -211,6 +211,9 @@ trait McpConnection[F[_]]:
   /** One page of the session's tasks (`tasks/list`). */
   def listTasks(cursor: Option[String] = None): F[(List[Task], Option[String])]
 
+  /** The tasks extension of the 2026-07-28 protocol. */
+  def tasks: TaskClient[F]
+
   // === Lifecycle ===
 
   /** Ping the server to check connectivity (`server/discover` on a stateless connection, which has
@@ -350,11 +353,13 @@ object McpConnection:
         method: String,
         params: Json,
         decode: Json => F[A],
-        onProgress: Option[ProgressParams => F[Unit]] = None
+        onProgress: Option[ProgressParams => F[Unit]] = None,
+        declareTasks: Boolean = false
     ): F[A] =
       stateless match
         case None     => exchange(method, params, onProgress).flatMap(decode)
-        case Some(st) => statelessRequest(st, method, params, onProgress).flatMap(decode)
+        case Some(st) =>
+          statelessRequest(st, method, params, onProgress, declareTasks).flatMap(decode)
 
     /** One stateless request, carried to completion: each input-required round is answered with the
       * client's handlers and retried with `inputResponses` and the echoed `requestState`; a -32022
@@ -364,11 +369,14 @@ object McpConnection:
         st: StatelessContext[F],
         method: String,
         params: Json,
-        onProgress: Option[ProgressParams => F[Unit]]
+        onProgress: Option[ProgressParams => F[Unit]],
+        declareTasks: Boolean
     ): F[Json] =
+      val caps =
+        if declareTasks then TasksExtension.declare(st.capabilities) else st.capabilities
       def withMeta(p: Json): F[Json] =
         (st.version.get, st.logLevel.get).mapN { (version, level) =>
-          val meta = RequestMeta(version, st.capabilities, Some(st.clientInfo), level).asJson
+          val meta = RequestMeta(version, caps, Some(st.clientInfo), level).asJson
           p.deepMerge(Json.obj("_meta" -> meta))
         }
 
@@ -387,7 +395,7 @@ object McpConnection:
               case Left(msg) => Concurrent[F].raiseError(McpError.InternalError(msg))
               // A created task is the answer the caller asked for (see callToolTask).
               case Right(ResultType.Complete | ResultType.Task) => Concurrent[F].pure(json)
-              case Right(ResultType.InputRequired) =>
+              case Right(ResultType.InputRequired)              =>
                 if !InputMethods(method) then
                   Concurrent[F].raiseError(
                     McpError.InternalError(s"Server asked for input on $method, which cannot")
@@ -621,6 +629,70 @@ object McpConnection:
         cursorParams(cursor),
         _.as[ListTasksResult].liftTo[F].map(r => (r.tasks, r.nextCursor))
       )
+
+    object tasks extends TaskClient[F]:
+      def offered: Boolean = stateless.isDefined && TasksExtension.offeredBy(serverCapabilities)
+
+      private def modern[A](method: String, params: Json)(decode: Json => F[A]): F[A] =
+        stateless match
+          case Some(st) => statelessRequest(st, method, params, None, true).flatMap(decode)
+          case None     =>
+            McpError
+              .InvalidRequest(
+                s"$method: the tasks extension needs a 2026-07-28 connection; use callToolTask"
+              )
+              .raiseError[F, A]
+
+      def callTool[A: Encoder](name: String, arguments: A): F[ToolCallOutcome] =
+        modern(McpMethod.ToolsCall, toolCallParams(name, arguments)) { json =>
+          ResultType.fromWire(json.hcursor.get[String](ResultType.Field).toOption) match
+            case Right(ResultType.Task) =>
+              json.as[TaskInfo].liftTo[F].map(ToolCallOutcome.Created(_))
+            case _ => json.as[ToolResult].liftTo[F].map(ToolCallOutcome.Completed(_))
+        }
+
+      def get(taskId: String): F[DetailedTask] =
+        modern(McpMethod.TasksGet, taskParams(taskId))(_.as[DetailedTask].liftTo[F])
+
+      def update(taskId: String, responses: InputResponses): F[Unit] =
+        modern(
+          McpMethod.TasksUpdate,
+          taskParams(taskId).deepMerge(Json.obj("inputResponses" -> Json.fromFields(responses)))
+        )(_ => Concurrent[F].unit)
+
+      def cancel(taskId: String): F[Unit] =
+        modern(McpMethod.TasksCancel, taskParams(taskId))(_ => Concurrent[F].unit)
+
+      def await(taskId: String, pollInterval: Option[FiniteDuration] = None)(using
+          T: cats.effect.Temporal[F]
+      ): F[ToolResult] =
+        get(taskId).flatMap { task =>
+          task.status match
+            case TaskStatus.Completed =>
+              task.toolResult
+                .getOrElse(Left(DecodingFailure("completed task without a result", Nil)))
+                .liftTo[F]
+            case TaskStatus.Failed =>
+              val error = task.error.getOrElse(JsonRpcError.internalError("task failed"))
+              T.raiseError(McpError.fromJsonRpcError(error))
+            case TaskStatus.Cancelled =>
+              T.raiseError(McpError.InternalError(s"Task $taskId was cancelled"))
+            case TaskStatus.InputRequired =>
+              val requests = task.inputRequests.getOrElse(Map.empty).toList
+              val fulfil   = stateless
+                .map(_.fulfil)
+                .getOrElse((_: InputRequest) =>
+                  T.raiseError[Json](McpError.InternalError("no input handlers"))
+                )
+              requests.traverse((key, r) => fulfil(r).tupleLeft(key)).flatMap { answers =>
+                update(taskId, answers.toMap) *> await(taskId, pollInterval)
+              }
+            case TaskStatus.Working =>
+              val interval = pollInterval
+                .orElse(task.task.pollIntervalMs.map(ms => FiniteDuration(ms, "ms")))
+                .getOrElse(FiniteDuration(1, "s"))
+              T.sleep(interval) *> await(taskId, pollInterval)
+        }
 
     def ping: F[Unit] =
       if isStateless then requestJson(McpMethod.ServerDiscover).void

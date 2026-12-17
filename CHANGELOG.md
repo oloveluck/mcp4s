@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.5.0 - Unreleased
+
+Tasks on MCP 2026-07-28: the server and client implement the `io.modelcontextprotocol/tasks`
+extension (SEP-2663), and every tasks scenario of the 2026-07-28 conformance suite passes.
+
+### Added
+
+- **Tasks extension, server.** A server with task-supporting tools advertises the extension
+  under `capabilities.extensions` in `server/discover`. A `tools/call` that declares the
+  extension in its `_meta` answers with a task (`resultType: "task"`) and runs the handler in
+  the background. `tasks/get` reports the task with its result, error or pending input requests
+  inline. `tasks/update` answers input requests, which handlers ask for with the usual
+  `ctx.elicitation`, `ctx.sampling`, `ctx.listRoots` and `ctx.inputs`. `tasks/cancel` stops the
+  handler. Without the extension, `Optional` tools run as ordinary calls and `Required` ones fail
+  with `-32021`. `tasks/*` requests carry `Mcp-Name: <taskId>`. Task ids are 128 random bits;
+  `StatelessConfig.taskTtl`, `taskPollInterval` and `maxTasks` bound the task table.
+- `Tools.startTasksOnRequest` and `ToolContext.startTask`: a tool gathers input over multi
+  round-trip requests first and becomes a task when it calls `startTask`.
+  `Server.taskStart` exposes the choice.
+- **Tasks extension, client.** `McpConnection.tasks`: `callTool` (returns
+  `ToolCallOutcome.Completed` or `Created`), `get`, `update`, `cancel`, and `await`, which polls
+  and answers input requests with the client's handlers. The extension is declared only on
+  `tasks.callTool`, so other calls are unaffected.
+- Core types: `TasksExtension`, `TaskInfo`, `DetailedTask`, `ToolCallOutcome`,
+  `ResultType.Task`, `McpMethod.TasksUpdate`.
+
+### Changed
+
+- `ToolContext` has a new abstract method, `startTask`. Custom `ToolContext` implementations
+  must add it (`F.unit` keeps the old behaviour).
+- The 2026-07-28 conformance suite is pinned to its 0.2.0 release (was 0.2.0-alpha.12).
+
 ## 0.4.0 - 2026-12-16
 
 mcp4s now speaks **MCP 2026-07-28**, the stateless revision, as well as 2025-11-25. Both live on

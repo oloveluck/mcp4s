@@ -98,6 +98,53 @@ than once, such as an fs2 `Topic`.
 
 ## Tasks
 
+Tools opt in with `withTaskSupport(TaskSupport.Optional)` (or `Required`); the handler is the
+same in both eras.
+
+### 2026-07-28: the tasks extension
+
+On the stateless protocol, tasks are the `io.modelcontextprotocol/tasks` extension (SEP-2663).
+A server with task-supporting tools advertises it under `capabilities.extensions` in
+`server/discover`. A client opts in per request, by declaring the extension in that request's
+`_meta` client capabilities. A `tools/call` that does so on a task-supporting tool answers at
+once with a task (`resultType: "task"`, the task's id, status and timestamps) while the handler
+runs in the background:
+
+- `tasks/get` reports the task. A `completed` task carries the tool result inline (a tool error
+  is still `completed`, with `isError` set); a `failed` one carries the JSON-RPC error the
+  handler raised; an `input_required` one carries the `inputRequests` its handler is waiting on.
+- `tasks/update` answers input requests by key. Handlers ask with the usual `ctx.elicitation`,
+  `ctx.sampling`, `ctx.listRoots` or `ctx.inputs`; inside a task the call waits for the answer
+  instead of ending a round.
+- `tasks/cancel` cancels the handler's fiber. Cancelling a finished task changes nothing.
+
+Without the extension an `Optional` tool runs as an ordinary call and a `Required` one fails with
+`-32021`. Task ids are 128 random bits and the only handle on a task, so treat them like
+capabilities. Tasks are kept for `StatelessConfig.taskTtl` (one hour by default) and cancelled if
+still running then. `taskPollInterval` and `maxTasks` tune the rest. Progress and log messages
+from inside a task are dropped: the request that started it has already been answered.
+
+A tool can gather input over multi round-trip requests first and become a task only when it is
+ready to do the slow part. Wrap it in `Tools.startTasksOnRequest` and call `ctx.startTask` at that
+point:
+
+```scala
+def askForTarget: ElicitParams                = ???
+def runDeploy(target: Json): IO[ToolResult] = ???
+
+Tools.startTasksOnRequest(
+  mcp4s.schema.Tool("deploy").withTaskSupport(TaskSupport.Optional).handleWith[IO] { (_, ctx) =>
+    for
+      in <- ctx.inputs(Map("target" -> InputRequest.Elicit(askForTarget)))
+      _  <- ctx.startTask        // the call answers with a task here
+      r  <- runDeploy(in("target"))
+    yield r
+  }
+)
+```
+
+### 2025-11-25: task-augmented requests
+
 A task-augmented `tools/call` (SEP-1686, experimental in 2025-11-25) returns immediately with a
 task id; the client polls `tasks/get` and fetches the outcome with `tasks/result`. Tools opt in
 with `withTaskSupport(TaskSupport.Optional)` (or `Required`), which also makes the server

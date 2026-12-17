@@ -89,7 +89,25 @@ your handlers answer. See [Server-to-client traffic](../concepts/server-to-clien
 
 ## Tasks
 
-Tasks need a session (`ProtocolPreference.Legacy`, or a server without 2026-07-28).
-`conn.callToolTask(name, args)` starts a task-augmented call and returns the task; `getTask`,
-`taskResult`, `cancelTask` and `listTasks` manage it. `conn.supportsToolTasks` tells you whether
-the server accepts them.
+On a 2026-07-28 connection, `conn.tasks` speaks the tasks extension. `conn.tasks.offered` tells
+you whether the server offers it. `conn.tasks.callTool(name, args)` declares the extension for
+that one call and returns `ToolCallOutcome.Completed(result)` if the server answered at once, or
+`ToolCallOutcome.Created(task)`. `get`, `update` and `cancel` map to `tasks/get`, `tasks/update`
+and `tasks/cancel`. `await` polls until the task ends, answering its input requests with your
+elicitation, sampling and roots handlers:
+
+```scala
+val args = Json.obj("scene" -> Json.fromString("intro"))
+
+conn.tasks.callTool("render", args).flatMap {
+  case ToolCallOutcome.Completed(result) => IO.pure(result)
+  case ToolCallOutcome.Created(task)     => conn.tasks.await(task.taskId)
+}
+```
+
+Plain `conn.callTool` never declares the extension, so it always waits for the result.
+
+On a session (`ProtocolPreference.Legacy`, or a server without 2026-07-28),
+`conn.callToolTask(name, args)` starts a 2025-11-25 task-augmented call and returns the task;
+`getTask`, `taskResult`, `cancelTask` and `listTasks` manage it. `conn.supportsToolTasks` tells
+you whether the server accepts them.
