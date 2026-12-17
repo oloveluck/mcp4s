@@ -57,6 +57,9 @@ trait Server[F[_]]:
   ): F[ToolResult] =
     callTool(name, arguments) // Default: ignore context
 
+  /** When a call to `tool` made with the tasks extension becomes a task. */
+  def taskStart(@scala.annotation.unused tool: String): TaskStart = TaskStart.Immediate
+
   // === Resource Methods ===
 
   /** List available resources */
@@ -188,6 +191,7 @@ object Server:
           instructions as _,
           listChanges as _,
           resourceChanges as _,
+          taskStart as _,
           *
         }
         val info: ServerInfo                            = newInfo
@@ -210,6 +214,7 @@ object Server:
             context: ToolContext[F]
         ): F[ToolResult] =
           server.callToolWithContext(name, arguments, context)
+        override def taskStart(tool: String): TaskStart = server.taskStart(tool)
 
 /** Composed MCP server that delegates to two underlying servers.
   *
@@ -246,6 +251,10 @@ final private class ComposedServer[F[_]: Concurrent](
     left.callToolWithContext(name, arguments, context).recoverWith {
       case McpError.ToolNotFound(_) => right.callToolWithContext(name, arguments, context)
     }
+
+  override def taskStart(tool: String): TaskStart =
+    if left.taskStart(tool) == TaskStart.OnRequest then TaskStart.OnRequest
+    else right.taskStart(tool)
 
   def listResources: F[List[Resource]] =
     for
@@ -366,6 +375,8 @@ final private class DeclarativeServer[F[_]: Concurrent](
       .getOrElseF(
         Concurrent[F].raiseError(McpError.ToolNotFound(name))
       )
+
+  override def taskStart(tool: String): TaskStart = tools.taskStart(tool)
 
   def listResources: F[List[Resource]] = resources.list
 

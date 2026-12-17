@@ -385,7 +385,8 @@ object McpConnection:
           case Right(json) =>
             ResultType.fromWire(json.hcursor.get[String](ResultType.Field).toOption) match
               case Left(msg) => Concurrent[F].raiseError(McpError.InternalError(msg))
-              case Right(ResultType.Complete)      => Concurrent[F].pure(json)
+              // A created task is the answer the caller asked for (see callToolTask).
+              case Right(ResultType.Complete | ResultType.Task) => Concurrent[F].pure(json)
               case Right(ResultType.InputRequired) =>
                 if !InputMethods(method) then
                   Concurrent[F].raiseError(

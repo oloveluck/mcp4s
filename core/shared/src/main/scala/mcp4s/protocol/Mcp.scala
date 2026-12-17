@@ -873,6 +873,7 @@ object McpMethod:
   val TasksGet: String    = "tasks/get"
   val TasksResult: String = "tasks/result"
   val TasksCancel: String = "tasks/cancel"
+  val TasksUpdate: String = "tasks/update"
   val TasksList: String   = "tasks/list"
   val TasksStatus: String = "notifications/tasks/status"
 

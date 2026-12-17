@@ -903,6 +903,52 @@ object Codecs:
 
   given Decoder[InputRequiredResult] = deriveDecoder
 
+  // === Tasks extension ===
+
+  // `ttlMs` is always present on the wire, `null` meaning no limit.
+  given Encoder[TaskInfo] = Encoder.instance: t =>
+    Json
+      .obj(
+        "taskId"         -> Json.fromString(t.taskId),
+        "status"         -> t.status.asJson,
+        "statusMessage"  -> t.statusMessage.asJson,
+        "createdAt"      -> Json.fromString(t.createdAt),
+        "lastUpdatedAt"  -> Json.fromString(t.lastUpdatedAt),
+        "pollIntervalMs" -> t.pollIntervalMs.asJson
+      )
+      .dropNullValues
+      .deepMerge(Json.obj("ttlMs" -> t.ttlMs.asJson))
+
+  given Decoder[TaskInfo] = Decoder.instance: cursor =>
+    for
+      taskId         <- cursor.get[String]("taskId")
+      status         <- cursor.get[TaskStatus]("status")
+      createdAt      <- cursor.get[String]("createdAt")
+      lastUpdatedAt  <- cursor.get[String]("lastUpdatedAt")
+      ttlMs          <- cursor.get[Option[Long]]("ttlMs")
+      pollIntervalMs <- cursor.get[Option[Long]]("pollIntervalMs")
+      statusMessage  <- cursor.get[Option[String]]("statusMessage")
+    yield TaskInfo(taskId, status, createdAt, lastUpdatedAt, ttlMs, pollIntervalMs, statusMessage)
+
+  given Encoder[DetailedTask] = Encoder.instance: d =>
+    d.task.asJson.deepMerge(
+      Json
+        .obj(
+          "result"        -> d.result.asJson,
+          "error"         -> d.error.asJson,
+          "inputRequests" -> d.inputRequests.asJson
+        )
+        .dropNullValues
+    )
+
+  given Decoder[DetailedTask] = Decoder.instance: cursor =>
+    for
+      task          <- cursor.as[TaskInfo]
+      result        <- cursor.get[Option[Json]]("result")
+      error         <- cursor.get[Option[JsonRpcError]]("error")
+      inputRequests <- cursor.get[Option[Map[String, InputRequest]]]("inputRequests")
+    yield DetailedTask(task, result, error, inputRequests)
+
   given Encoder[DiscoverResult] = Encoder.instance: d =>
     Json
       .obj(

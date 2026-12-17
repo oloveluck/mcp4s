@@ -38,17 +38,23 @@ object McpHeaders:
   private val Prefix = "=?base64?"
   private val Suffix = "?="
 
-  /** The `Mcp-Name` source for methods that require it: `params.name` or `params.uri`. */
+  /** The `Mcp-Name` source for methods that require it: `params.name`, `params.uri` or, for the
+    * tasks extension's methods, `params.taskId`.
+    */
   def nameOf(method: String, params: Option[Json]): Option[String] =
     val c = params.getOrElse(Json.obj()).hcursor
     method match
       case McpMethod.ToolsCall | McpMethod.PromptsGet => c.get[String]("name").toOption
       case McpMethod.ResourcesRead                    => c.get[String]("uri").toOption
+      case m if taskMethods.contains(m)               => c.get[String]("taskId").toOption
       case _                                          => None
 
   /** Methods whose requests must carry `Mcp-Name`. */
   val NamedMethods: Set[String] =
-    Set(McpMethod.ToolsCall, McpMethod.PromptsGet, McpMethod.ResourcesRead)
+    Set(McpMethod.ToolsCall, McpMethod.PromptsGet, McpMethod.ResourcesRead) ++ taskMethods
+
+  private def taskMethods: Set[String] =
+    Set(McpMethod.TasksGet, McpMethod.TasksUpdate, McpMethod.TasksCancel)
 
   /** Encode a header value: as-is when it is plain visible ASCII without surrounding whitespace,
     * otherwise (or when it would read as the sentinel) as `=?base64?...?=` of its UTF-8 bytes.
