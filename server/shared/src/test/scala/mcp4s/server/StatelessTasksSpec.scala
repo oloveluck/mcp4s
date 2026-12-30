@@ -154,6 +154,20 @@ class StatelessTasksSpec extends CatsEffectSuite:
     }
   }
 
+  test("a refused call leaves no task behind") {
+    val config = StatelessConfig(maxTasks = 1)
+    Deferred[IO, Unit].flatMap(gate =>
+      StatelessHandler[IO](server(gate), config).use { handler =>
+        val bad = Json.obj("name" -> "slow".asJson, "requestState" -> "forged".asJson)
+        for
+          refused <- send(handler, McpMethod.ToolsCall, bad)
+          _ = assertEquals(refused.leftMap(_.code), Left(JsonRpcErrorCode.InvalidParams))
+          accepted <- call(handler, "slow")
+        yield assert(accepted.isRight, s"$accepted")
+      }
+    )
+  }
+
   test("a task asks for input through tasks/get and takes the answer from tasks/update") {
     fixture { (handler, _) =>
       for
