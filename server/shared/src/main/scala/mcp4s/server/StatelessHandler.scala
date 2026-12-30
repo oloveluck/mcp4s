@@ -266,9 +266,8 @@ final class StatelessHandler[F[_]] private (
 
   private def failure(id: RequestId, err: Throwable): Outcome[F] =
     val error = err match
-      case e: McpError                 => McpError.toJsonRpcError(e)
       case e: io.circe.DecodingFailure => JsonRpcError.invalidParams(e.getMessage)
-      case e => JsonRpcError.internalError(Option(e.getMessage).getOrElse(e.toString))
+      case e                           => McpError.answerFor(e)
     Outcome.Reply(JsonRpcErrorResponse(id, error), HttpStatus.of(error.code, err))
 
   // === Multi round-trip requests ===

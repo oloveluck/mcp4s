@@ -33,6 +33,10 @@ object Codecs:
   private inline def derivedEncoder[A](using inline m: Mirror.Of[A]): Encoder[A] =
     deriveEncoder[A].mapJson(_.dropNullValues)
 
+  /** An object of the given fields, leaving out the `null` ones (absent optional fields). */
+  private def objWithoutNulls(fields: (String, Json)*): Json =
+    Json.fromFields(fields.filterNot(_._2.isNull))
+
   // === RequestId ===
 
   given Encoder[RequestId] = Encoder.instance:
@@ -41,11 +45,10 @@ object Codecs:
     case RequestId.NullId      => Json.Null
 
   given Decoder[RequestId] = Decoder.instance: cursor =>
-    cursor
-      .as[String]
-      .map(RequestId.StringId(_))
-      .orElse(cursor.as[Long].map(RequestId.NumberId(_)))
-      .orElse(cursor.as[Option[Unit]].map(_ => RequestId.NullId))
+    val id = cursor.value
+    if id.isString then cursor.as[String].map(RequestId.StringId(_))
+    else if id.isNull then Right(RequestId.NullId)
+    else cursor.as[Long].map(RequestId.NumberId(_))
 
   // === JsonRpcError ===
 
@@ -120,12 +123,10 @@ object Codecs:
     case e: JsonRpcErrorResponse => e.asJson
 
   given Decoder[JsonRpcMessage] = Decoder.instance: cursor =>
-    val hasId     = cursor.downField("id").succeeded
-    val hasMethod = cursor.downField("method").succeeded
-    val hasResult = cursor.downField("result").succeeded
-    val hasError  = cursor.downField("error").succeeded
+    val fields             = cursor.value.asObject.getOrElse(JsonObject.empty)
+    def has(field: String) = fields.contains(field)
 
-    (hasId, hasMethod, hasResult, hasError) match
+    (has("id"), has("method"), has("result"), has("error")) match
       case (true, true, false, false)  => cursor.as[JsonRpcRequest]
       case (false, true, false, false) => cursor.as[JsonRpcNotification]
       case (true, false, true, false)  => cursor.as[JsonRpcResponse]
@@ -316,67 +317,55 @@ object Codecs:
     case other           => Left(s"Unknown content type: $other")
 
   given Encoder[TextContent] = Encoder.instance: tc =>
-    Json
-      .obj(
-        "type"        -> Json.fromString("text"),
-        "text"        -> Json.fromString(tc.text),
-        "annotations" -> tc.annotations.asJson,
-        "_meta"       -> tc._meta.asJson
-      )
-      .dropNullValues
+    objWithoutNulls(
+      "type"        -> Json.fromString("text"),
+      "text"        -> Json.fromString(tc.text),
+      "annotations" -> tc.annotations.asJson,
+      "_meta"       -> tc._meta.asJson
+    )
 
   given Encoder[ImageContent] = Encoder.instance: ic =>
-    Json
-      .obj(
-        "type"        -> Json.fromString("image"),
-        "data"        -> Json.fromString(ic.data),
-        "mimeType"    -> Json.fromString(ic.mimeType),
-        "annotations" -> ic.annotations.asJson,
-        "_meta"       -> ic._meta.asJson
-      )
-      .dropNullValues
+    objWithoutNulls(
+      "type"        -> Json.fromString("image"),
+      "data"        -> Json.fromString(ic.data),
+      "mimeType"    -> Json.fromString(ic.mimeType),
+      "annotations" -> ic.annotations.asJson,
+      "_meta"       -> ic._meta.asJson
+    )
 
   given Encoder[AudioContent] = Encoder.instance: ac =>
-    Json
-      .obj(
-        "type"        -> Json.fromString("audio"),
-        "data"        -> Json.fromString(ac.data),
-        "mimeType"    -> Json.fromString(ac.mimeType),
-        "annotations" -> ac.annotations.asJson,
-        "_meta"       -> ac._meta.asJson
-      )
-      .dropNullValues
+    objWithoutNulls(
+      "type"        -> Json.fromString("audio"),
+      "data"        -> Json.fromString(ac.data),
+      "mimeType"    -> Json.fromString(ac.mimeType),
+      "annotations" -> ac.annotations.asJson,
+      "_meta"       -> ac._meta.asJson
+    )
 
   given Encoder[ResourceContentRef] = Encoder.instance: rc =>
-    Json
-      .obj(
-        "type"     -> Json.fromString("resource"),
-        "resource" -> Json
-          .obj(
-            "uri"      -> Json.fromString(rc.uri),
-            "mimeType" -> rc.mimeType.fold(Json.Null)(Json.fromString),
-            "text"     -> rc.text.fold(Json.Null)(Json.fromString)
-          )
-          .dropNullValues,
-        "annotations" -> rc.annotations.asJson,
-        "_meta"       -> rc._meta.asJson
-      )
-      .dropNullValues
+    objWithoutNulls(
+      "type"     -> Json.fromString("resource"),
+      "resource" -> objWithoutNulls(
+        "uri"      -> Json.fromString(rc.uri),
+        "mimeType" -> rc.mimeType.fold(Json.Null)(Json.fromString),
+        "text"     -> rc.text.fold(Json.Null)(Json.fromString)
+      ),
+      "annotations" -> rc.annotations.asJson,
+      "_meta"       -> rc._meta.asJson
+    )
 
   given Encoder[ResourceLinkContent] = Encoder.instance: rl =>
-    Json
-      .obj(
-        "type"        -> Json.fromString("resource_link"),
-        "uri"         -> Json.fromString(rl.uri),
-        "name"        -> Json.fromString(rl.name),
-        "title"       -> rl.title.asJson,
-        "description" -> rl.description.asJson,
-        "mimeType"    -> rl.mimeType.asJson,
-        "annotations" -> rl.annotations.asJson,
-        "size"        -> rl.size.asJson,
-        "icons"       -> rl.icons.asJson
-      )
-      .dropNullValues
+    objWithoutNulls(
+      "type"        -> Json.fromString("resource_link"),
+      "uri"         -> Json.fromString(rl.uri),
+      "name"        -> Json.fromString(rl.name),
+      "title"       -> rl.title.asJson,
+      "description" -> rl.description.asJson,
+      "mimeType"    -> rl.mimeType.asJson,
+      "annotations" -> rl.annotations.asJson,
+      "size"        -> rl.size.asJson,
+      "icons"       -> rl.icons.asJson
+    )
 
   given Encoder[Content] = Encoder.instance:
     case tc: TextContent         => tc.asJson
@@ -545,16 +534,14 @@ object Codecs:
   // `ttl` is required on the wire and `null` means unlimited, so it must survive the
   // null-dropping applied to the other optional fields.
   given Encoder[Task] = Encoder.instance: t =>
-    Json
-      .obj(
-        "taskId"        -> Json.fromString(t.taskId),
-        "status"        -> t.status.asJson,
-        "statusMessage" -> t.statusMessage.asJson,
-        "createdAt"     -> Json.fromString(t.createdAt),
-        "lastUpdatedAt" -> Json.fromString(t.lastUpdatedAt),
-        "pollInterval"  -> t.pollInterval.asJson
-      )
-      .dropNullValues
+    objWithoutNulls(
+      "taskId"        -> Json.fromString(t.taskId),
+      "status"        -> t.status.asJson,
+      "statusMessage" -> t.statusMessage.asJson,
+      "createdAt"     -> Json.fromString(t.createdAt),
+      "lastUpdatedAt" -> Json.fromString(t.lastUpdatedAt),
+      "pollInterval"  -> t.pollInterval.asJson
+    )
       .deepMerge(Json.obj("ttl" -> t.ttl.asJson))
 
   given Decoder[Task] = Decoder.instance: cursor =>
@@ -597,13 +584,11 @@ object Codecs:
   given Decoder[CompletionArgument] = deriveDecoder
 
   given Encoder[CompleteParams] = Encoder.instance: p =>
-    Json
-      .obj(
-        "ref"      -> p.ref.asJson,
-        "argument" -> p.argument.asJson,
-        "context"  -> p.context.map(args => Json.obj("arguments" -> args.asJson)).asJson
-      )
-      .dropNullValues
+    objWithoutNulls(
+      "ref"      -> p.ref.asJson,
+      "argument" -> p.argument.asJson,
+      "context"  -> p.context.map(args => Json.obj("arguments" -> args.asJson)).asJson
+    )
 
   given Decoder[CompleteParams] = Decoder.instance: cursor =>
     for
@@ -659,14 +644,12 @@ object Codecs:
     )
 
   given Encoder[ToolResultContent] = Encoder.instance: trc =>
-    Json
-      .obj(
-        "type"      -> Json.fromString("tool_result"),
-        "toolUseId" -> Json.fromString(trc.toolUseId),
-        "content"   -> trc.content.asJson,
-        "isError"   -> Json.fromBoolean(trc.isError)
-      )
-      .dropNullValues
+    objWithoutNulls(
+      "type"      -> Json.fromString("tool_result"),
+      "toolUseId" -> Json.fromString(trc.toolUseId),
+      "content"   -> trc.content.asJson,
+      "isError"   -> Json.fromBoolean(trc.isError)
+    )
 
   given Encoder[SamplingContent] = Encoder.instance:
     case stc: SamplingTextContent  => stc.asJson
@@ -707,13 +690,11 @@ object Codecs:
           Left(DecodingFailure(s"Unknown sampling content type: $other", cursor.history))
 
   given Encoder[SamplingMessage] = Encoder.instance: sm =>
-    Json
-      .obj(
-        "role"    -> sm.role.asJson,
-        "content" -> sm.content.asJson,
-        "_meta"   -> sm._meta.asJson
-      )
-      .dropNullValues
+    objWithoutNulls(
+      "role"    -> sm.role.asJson,
+      "content" -> sm.content.asJson,
+      "_meta"   -> sm._meta.asJson
+    )
 
   given Decoder[SamplingMessage] = Decoder.instance: cursor =>
     for
@@ -747,15 +728,13 @@ object Codecs:
   given Decoder[CreateMessageParams] = deriveDecoder
 
   given Encoder[CreateMessageResult] = Encoder.instance: cmr =>
-    Json
-      .obj(
-        "role"       -> cmr.role.asJson,
-        "content"    -> cmr.content.asJson,
-        "model"      -> Json.fromString(cmr.model),
-        "stopReason" -> cmr.stopReason.asJson,
-        "_meta"      -> cmr._meta.asJson
-      )
-      .dropNullValues
+    objWithoutNulls(
+      "role"       -> cmr.role.asJson,
+      "content"    -> cmr.content.asJson,
+      "model"      -> Json.fromString(cmr.model),
+      "stopReason" -> cmr.stopReason.asJson,
+      "_meta"      -> cmr._meta.asJson
+    )
 
   given Decoder[CreateMessageResult] = Decoder.instance: cursor =>
     for
@@ -815,12 +794,10 @@ object Codecs:
     case other     => Left(s"Unknown elicit action: $other")
 
   given Encoder[ElicitResult] = Encoder.instance: er =>
-    Json
-      .obj(
-        "action"  -> er.action.asJson,
-        "content" -> er.content.map(_.asJson).getOrElse(Json.Null)
-      )
-      .dropNullValues
+    objWithoutNulls(
+      "action"  -> er.action.asJson,
+      "content" -> er.content.map(_.asJson).getOrElse(Json.Null)
+    )
 
   given Decoder[ElicitResult] = Decoder.instance: cursor =>
     for
@@ -864,15 +841,13 @@ object Codecs:
     yield CacheHints(ttl.getOrElse(0L).max(0L), scope.getOrElse(CacheScope.Private))
 
   given Encoder[RequestMeta] = Encoder.instance: m =>
-    Json
-      .obj(
-        McpMeta.ProtocolVersion    -> Json.fromString(m.protocolVersion),
-        McpMeta.ClientCapabilities -> m.clientCapabilities.asJson,
-        McpMeta.ClientInfo         -> m.clientInfo.asJson,
-        McpMeta.LogLevel           -> m.logLevel.asJson,
-        McpMeta.ProgressToken      -> m.progressToken.asJson
-      )
-      .dropNullValues
+    objWithoutNulls(
+      McpMeta.ProtocolVersion    -> Json.fromString(m.protocolVersion),
+      McpMeta.ClientCapabilities -> m.clientCapabilities.asJson,
+      McpMeta.ClientInfo         -> m.clientInfo.asJson,
+      McpMeta.LogLevel           -> m.logLevel.asJson,
+      McpMeta.ProgressToken      -> m.progressToken.asJson
+    )
 
   given Encoder[InputRequest] = Encoder.instance: r =>
     val params = r match
@@ -893,13 +868,11 @@ object Codecs:
     }
 
   given Encoder[InputRequiredResult] = Encoder.instance: r =>
-    Json
-      .obj(
-        ResultType.Field -> (ResultType.InputRequired: ResultType).asJson,
-        "inputRequests"  -> r.inputRequests.asJson,
-        "requestState"   -> r.requestState.asJson
-      )
-      .dropNullValues
+    objWithoutNulls(
+      ResultType.Field -> (ResultType.InputRequired: ResultType).asJson,
+      "inputRequests"  -> r.inputRequests.asJson,
+      "requestState"   -> r.requestState.asJson
+    )
 
   given Decoder[InputRequiredResult] = deriveDecoder
 
@@ -907,16 +880,14 @@ object Codecs:
 
   // `ttlMs` is always present on the wire, `null` meaning no limit.
   given Encoder[TaskInfo] = Encoder.instance: t =>
-    Json
-      .obj(
-        "taskId"         -> Json.fromString(t.taskId),
-        "status"         -> t.status.asJson,
-        "statusMessage"  -> t.statusMessage.asJson,
-        "createdAt"      -> Json.fromString(t.createdAt),
-        "lastUpdatedAt"  -> Json.fromString(t.lastUpdatedAt),
-        "pollIntervalMs" -> t.pollIntervalMs.asJson
-      )
-      .dropNullValues
+    objWithoutNulls(
+      "taskId"         -> Json.fromString(t.taskId),
+      "status"         -> t.status.asJson,
+      "statusMessage"  -> t.statusMessage.asJson,
+      "createdAt"      -> Json.fromString(t.createdAt),
+      "lastUpdatedAt"  -> Json.fromString(t.lastUpdatedAt),
+      "pollIntervalMs" -> t.pollIntervalMs.asJson
+    )
       .deepMerge(Json.obj("ttlMs" -> t.ttlMs.asJson))
 
   given Decoder[TaskInfo] = Decoder.instance: cursor =>
@@ -932,13 +903,11 @@ object Codecs:
 
   given Encoder[DetailedTask] = Encoder.instance: d =>
     d.task.asJson.deepMerge(
-      Json
-        .obj(
-          "result"        -> d.result.asJson,
-          "error"         -> d.error.asJson,
-          "inputRequests" -> d.inputRequests.asJson
-        )
-        .dropNullValues
+      objWithoutNulls(
+        "result"        -> d.result.asJson,
+        "error"         -> d.error.asJson,
+        "inputRequests" -> d.inputRequests.asJson
+      )
     )
 
   given Decoder[DetailedTask] = Decoder.instance: cursor =>
@@ -950,14 +919,12 @@ object Codecs:
     yield DetailedTask(task, result, error, inputRequests)
 
   given Encoder[DiscoverResult] = Encoder.instance: d =>
-    Json
-      .obj(
-        "supportedVersions" -> d.supportedVersions.asJson,
-        "capabilities"      -> d.capabilities.asJson,
-        "instructions"      -> d.instructions.asJson,
-        "_meta" -> d.serverInfo.map(i => Json.obj(McpMeta.ServerInfo -> i.asJson)).asJson
-      )
-      .dropNullValues
+    objWithoutNulls(
+      "supportedVersions" -> d.supportedVersions.asJson,
+      "capabilities"      -> d.capabilities.asJson,
+      "instructions"      -> d.instructions.asJson,
+      "_meta"             -> d.serverInfo.map(i => Json.obj(McpMeta.ServerInfo -> i.asJson)).asJson
+    )
 
   given Decoder[DiscoverResult] = Decoder.instance: cursor =>
     for

@@ -459,7 +459,7 @@ object McpConnection:
               .handleErrorWith: err =>
                 span.addAttribute(Attribute("error", true)) *>
                   span.addAttribute(Attribute("error.type", err.getClass.getSimpleName)) *>
-                  span.addAttribute(Attribute("error.message", err.getMessage)) *>
+                  span.addAttribute(Attribute("error.message", McpError.describe(err))) *>
                   Concurrent[F].raiseError(err)
           yield result
 

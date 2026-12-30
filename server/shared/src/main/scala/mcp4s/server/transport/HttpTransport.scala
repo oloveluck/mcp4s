@@ -382,7 +382,7 @@ object HttpTransport:
                 case Right(None)           => F.unit
                 case Left(err)             =>
                   stream.send(
-                    JsonRpcErrorResponse(request.id, JsonRpcError.internalError(err.getMessage))
+                    JsonRpcErrorResponse(request.id, McpError.answerFor(err))
                   )
               } *> stream.close
           Stream.bracket(run.start)(_.cancel) >> events(stream)

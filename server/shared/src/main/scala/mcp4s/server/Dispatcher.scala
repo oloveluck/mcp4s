@@ -16,7 +16,7 @@
 
 package mcp4s.server
 
-import cats.effect.{Deferred, Ref, Temporal}
+import cats.effect.{Fiber, Ref, Temporal}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import io.circe.*
@@ -111,7 +111,7 @@ object Dispatcher:
   )(using tracer: Tracer[F]): F[Dispatcher[F]] =
     for
       stateRef     <- Ref.of[F, State](State.Uninitialized)
-      inFlightRef  <- Ref.of[F, Map[RequestId, Deferred[F, Unit]]](Map.empty)
+      inFlightRef  <- Ref.of[F, Map[RequestId, Fiber[F, Throwable, Json]]](Map.empty)
       listCacheRef <- Ref.of[F, Map[String, (AnyRef, Json)]](Map.empty)
       logLevelRef  <- Ref.of[F, Option[LogLevel]](None)
       subsRef      <- Ref.of[F, Set[String]](Set.empty)
@@ -140,7 +140,7 @@ object Dispatcher:
       config: Config,
       contextFactory: Option[(RequestId, Option[RequestId]) => F[ToolContext[F]]],
       stateRef: Ref[F, State],
-      inFlightRequests: Ref[F, Map[RequestId, Deferred[F, Unit]]],
+      inFlightRequests: Ref[F, Map[RequestId, Fiber[F, Throwable, Json]]],
       listCache: Ref[F, Map[String, (AnyRef, Json)]],
       logLevelRef: Ref[F, Option[LogLevel]],
       subscriptionsRef: Ref[F, Set[String]],
@@ -184,34 +184,35 @@ object Dispatcher:
         case _ => F.pure(None)
 
     private def handleRequest(req: JsonRpcRequest, span: Span[F]): F[JsonRpcMessage] =
-      (for
-        cancelToken <- Deferred[F, Unit]
-        _           <- inFlightRequests.update(_ + (req.id -> cancelToken))
-        result      <- F
-          .race(
-            cancelToken.get,
-            handleMethod(req.id, req.method, req.params.getOrElse(Json.obj()))
-          )
-          .guarantee(inFlightRequests.update(_ - req.id))
-      yield result match
-        case Left(_) =>
-          JsonRpcErrorResponse(
-            req.id,
-            JsonRpcError(JsonRpcErrorCode.RequestCancelled, "Request cancelled", None)
-          )
-        case Right(json) =>
-          JsonRpcResponse(req.id, json)
-      ).handleErrorWith { err =>
+      runCancellable(req).handleErrorWith { err =>
         span.addAttribute(Attribute("error", true)) *>
           span.addAttribute(Attribute("error.type", err.getClass.getSimpleName)) *>
-          span.addAttribute(Attribute("error.message", err.getMessage)) *>
-          F.pure(JsonRpcErrorResponse(req.id, toRpcError(err)))
+          span.addAttribute(Attribute("error.message", McpError.describe(err))) *>
+          F.pure(JsonRpcErrorResponse(req.id, McpError.answerFor(err)))
       }
 
-    private def toRpcError(err: Throwable): JsonRpcError =
-      err match
-        case e: McpError => McpError.toJsonRpcError(e)
-        case e           => JsonRpcError.internalError(e.getMessage)
+    /** Run the request in its own fiber, registered so `notifications/cancelled` can stop it.
+      * Cancelling the dispatch stops the handler too.
+      */
+    private def runCancellable(req: JsonRpcRequest): F[JsonRpcMessage] =
+      F.uncancelable: poll =>
+        for
+          fiber   <- F.start(handleMethod(req.id, req.method, req.params.getOrElse(Json.obj())))
+          _       <- inFlightRequests.update(_ + (req.id -> fiber))
+          outcome <- poll(fiber.join)
+            .onCancel(fiber.cancel)
+            .guarantee(inFlightRequests.update(_ - req.id))
+          reply <- outcome.fold(
+            F.pure[JsonRpcMessage](
+              JsonRpcErrorResponse(
+                req.id,
+                JsonRpcError(JsonRpcErrorCode.RequestCancelled, "Request cancelled", None)
+              )
+            ),
+            F.raiseError[JsonRpcMessage],
+            _.map(JsonRpcResponse(req.id, _))
+          )
+        yield reply
 
     private def handleNotification(notif: JsonRpcNotification): F[Unit] =
       notif.method match
@@ -221,8 +222,9 @@ object Dispatcher:
             case Some(cp) =>
               inFlightRequests.modify { map =>
                 map.get(cp.requestId) match
-                  case Some(token) => (map - cp.requestId, token.complete(()).void)
-                  case None        => (map, F.unit)
+                  // Don't make the notification wait for the handler's finalizers.
+                  case Some(handler) => (map - cp.requestId, handler.cancel.start.void)
+                  case None          => (map, F.unit)
               }.flatten
             case None => F.unit
         case _ =>
@@ -464,4 +466,8 @@ object Dispatcher:
           TaskRegistry.Settled(TaskStatus.Failed, Right(r.asJson))
         case Right(r)  => TaskRegistry.Settled(TaskStatus.Completed, Right(r.asJson))
         case Left(err) =>
-          TaskRegistry.Settled(TaskStatus.Failed, Left(toRpcError(err)), Some(err.getMessage))
+          TaskRegistry.Settled(
+            TaskStatus.Failed,
+            Left(McpError.answerFor(err)),
+            Some(McpError.describe(err))
+          )

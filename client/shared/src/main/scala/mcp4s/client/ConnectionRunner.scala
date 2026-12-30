@@ -263,7 +263,7 @@ private[client] object ConnectionRunner:
       _ <- channel
         .send(req)
         .handleErrorWith { err =>
-          val message = Option(err.getMessage).getOrElse(err.toString)
+          val message = McpError.describe(err)
           queue.offer(Some(JsonRpcErrorResponse(req.id, JsonRpcError.internalError(message)))) *>
             queue.offer(None)
         }

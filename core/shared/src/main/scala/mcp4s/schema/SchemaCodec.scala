@@ -18,6 +18,8 @@ package mcp4s.schema
 
 import io.circe.{Decoder, DecodingFailure, Encoder, HCursor, Json}
 
+import scala.annotation.tailrec
+
 /** Compiles a [[Schema]] into circe codecs. Because both directions come from the same schema
   * value, the wire format can never diverge from the advertised JSON Schema.
   *
@@ -81,11 +83,7 @@ private[mcp4s] object SchemaCodec:
 
       case Struct(name, fields, make, _) =>
         Decoder.instance { cursor =>
-          fields
-            .foldLeft[Decoder.Result[Vector[Any]]](Right(Vector.empty)) { (acc, field) =>
-              acc.flatMap(values => decodeField(cursor, field).map(values :+ _))
-            }
-            .map(make)
+          decodeFields(cursor, fields).map(make)
         }
 
       case Optional(underlying, _) =>
@@ -133,6 +131,21 @@ private[mcp4s] object SchemaCodec:
     field.schema match
       case _: Optional[?] if fieldValue == None => None
       case schema => Some(field.label -> schema.asInstanceOf[Schema[Any]].encoder(fieldValue))
+
+  /** Decode the fields in order, stopping at the first failure. */
+  private def decodeFields[S](
+      cursor: HCursor,
+      fields: Vector[Field[S, ?]]
+  ): Decoder.Result[Vector[Any]] =
+    val values = Vector.newBuilder[Any]
+    @tailrec
+    def loop(index: Int): Decoder.Result[Vector[Any]] =
+      if index == fields.size then Right(values.result())
+      else
+        decodeField(cursor, fields(index)) match
+          case Right(value)  => values += value; loop(index + 1)
+          case Left(failure) => Left(failure)
+    loop(0)
 
   private def decodeField[S, B](cursor: HCursor, field: Field[S, B]): Decoder.Result[B] =
     val fieldCursor = cursor.downField(field.label)

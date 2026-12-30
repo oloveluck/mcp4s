@@ -16,8 +16,9 @@
 
 package mcp4s.server
 
-import cats.effect.{IO, Ref}
+import cats.effect.{Deferred, IO, Ref}
 import io.circe.*
+import io.circe.syntax.*
 
 import org.typelevel.otel4s.trace.Tracer
 import mcp4s.protocol.*
@@ -563,4 +564,114 @@ class DispatcherSpec extends CatsEffectSuite:
     yield
       assertEquals(notifications.length, 3)
       notifications.foreach((token, _, _) => assertEquals(token, RequestId.NumberId(42)))
+  }
+
+  // === Failures without a message ===
+
+  /** A server with one tool, `run`, backed by `body`. */
+  private def serverRunning(body: IO[ToolResult]): Server[IO] =
+    Server.fromTools[IO](
+      ServerInfo("test-server", "1.0.0"),
+      Tools.single[IO](Tool("run", None, JsonSchema.obj(Map.empty, Nil)))(_ => body)
+    )
+
+  private def initialized(server: Server[IO]): IO[Dispatcher[IO]] =
+    Dispatcher[IO](server).flatTap: d =>
+      d.dispatch(
+        JsonRpcRequest(
+          RequestId.NumberId(0),
+          McpMethod.Initialize,
+          Some(
+            InitializeParams(
+              McpVersion.LatestLegacy,
+              ClientCapabilities(),
+              ClientInfo("test-client", "1.0.0")
+            ).asJson
+          )
+        )
+      )
+
+  private val callRun: JsonRpcRequest =
+    JsonRpcRequest(
+      RequestId.NumberId(1),
+      McpMethod.ToolsCall,
+      Some(Json.obj("name" -> Json.fromString("run")))
+    )
+
+  private val cancelRun: JsonRpcNotification =
+    JsonRpcNotification(McpMethod.Cancelled, Some(CancelledParams(callRun.id).asJson))
+
+  test("a handler exception without a message still produces a readable error") {
+    for
+      d        <- initialized(serverRunning(IO.raiseError(new RuntimeException())))
+      response <- d.dispatch(callRun)
+      wire = response.map(_.asJson.noSpaces).getOrElse("")
+    yield assert(wire.contains("java.lang.RuntimeException"), wire)
+  }
+
+  // === Cancellation ===
+
+  test("notifications/cancelled stops the handler and answers RequestCancelled") {
+    for
+      started <- Deferred[IO, Unit]
+      stopped <- Deferred[IO, Unit]
+      d       <- initialized(
+        serverRunning(
+          (started.complete(()) *> IO.never[ToolResult]).onCancel(stopped.complete(()).void)
+        )
+      )
+      call     <- d.dispatch(callRun).start
+      _        <- started.get
+      _        <- d.dispatch(cancelRun)
+      response <- call.joinWithNever
+      cleaned  <- stopped.tryGet
+    yield
+      assertEquals(cleaned, Some(()), "the handler's finalizers run before the reply")
+      response match
+        case Some(JsonRpcErrorResponse(id, error)) =>
+          assertEquals(id, callRun.id)
+          assertEquals(error.code, JsonRpcErrorCode.RequestCancelled)
+        case other => fail(s"expected a cancellation error, got $other")
+  }
+
+  test("notifications/cancelled returns without waiting for the handler to clean up") {
+    for
+      started <- Deferred[IO, Unit]
+      release <- Deferred[IO, Unit]
+      d       <- initialized(
+        serverRunning((started.complete(()) *> IO.never[ToolResult]).onCancel(release.get))
+      )
+      call  <- d.dispatch(callRun).start
+      _     <- started.get
+      _     <- d.dispatch(cancelRun)
+      _     <- release.complete(())
+      reply <- call.joinWithNever
+    yield assert(reply.isDefined)
+  }
+
+  test("cancelling the dispatch itself stops the handler") {
+    for
+      started <- Deferred[IO, Unit]
+      stopped <- Deferred[IO, Unit]
+      d       <- initialized(
+        serverRunning(
+          (started.complete(()) *> IO.never[ToolResult]).onCancel(stopped.complete(()).void)
+        )
+      )
+      call    <- d.dispatch(callRun).start
+      _       <- started.get
+      _       <- call.cancel
+      cleaned <- stopped.tryGet
+    yield assertEquals(cleaned, Some(()))
+  }
+
+  test("cancelling an unknown or finished request does nothing") {
+    for
+      d      <- initialized(serverRunning(IO.pure(ToolResult.text("ok"))))
+      first  <- d.dispatch(callRun)
+      _      <- d.dispatch(cancelRun)
+      second <- d.dispatch(callRun)
+    yield
+      assert(first.exists(_.isInstanceOf[JsonRpcResponse]))
+      assertEquals(second, first)
   }

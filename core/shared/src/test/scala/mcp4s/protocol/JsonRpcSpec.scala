@@ -36,6 +36,14 @@ class JsonRpcSpec extends FunSuite:
     assertEquals(id, RequestId.NumberId(42L))
   }
 
+  test("RequestId decodes strings, integers and null, and rejects anything else") {
+    assertEquals(decode[RequestId]("\"a\""), Right(RequestId.StringId("a")))
+    assertEquals(decode[RequestId]("7"), Right(RequestId.NumberId(7L)))
+    assertEquals(decode[RequestId]("null"), Right(RequestId.NullId))
+    List("1.5", "true", "{}", "[]").foreach: invalid =>
+      assert(decode[RequestId](invalid).isLeft, invalid)
+  }
+
   // === JsonRpcError Factory Tests ===
 
   test("JsonRpcError.parseError creates error with correct code") {

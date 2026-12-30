@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A handler that fails with an exception that has no message (such as `new RuntimeException()`)
+  now gets an error reply naming the exception. Before, encoding the reply threw a
+  `NullPointerException`. This affected 2025-11-25 server sessions and the client's handlers.
+- A JSON-RPC `id` of `{}` or `[]` is rejected. It used to be read as `null`.
+
+### Changed
+
+- Requests on 2025-11-25 sessions allocate less: about 30% less for `tools/call`, 38% for
+  `tools/list` and 28% for `resources/read`, measured with the in-memory JMH benchmarks.
+
 ## 0.5.0 - 2026-12-29
 
 Tasks on MCP 2026-07-28: the server and client implement the `io.modelcontextprotocol/tasks`
