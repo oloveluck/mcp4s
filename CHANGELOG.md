@@ -17,6 +17,13 @@
 
 ### Changed
 
+- **Tool arguments that do not fit the schema are answered with an `isError` result**, as the spec
+  asks since 2025-11-25, so that the model can correct them. It used to be the protocol error
+  `-32602`. On the client, `callTool` returns that result and typed calls raise
+  `ToolExecutionError`.
+- A sealed type with a case that has a field named `type` no longer derives a `Schema`. The
+  discriminator overwrote the field, so its value was lost.
+- A `Json` field is advertised without a type, because it accepts any value, not only objects.
 - **HTTP requests of more than 4 MB are refused with `413`.** Raise `HttpConfig.maxRequestSize` if
   your tools take larger arguments.
 - A server that has no session left answers `initialize` with `503` and the reason. It used to be an
@@ -40,13 +47,25 @@
   answered with an SSE stream instead of a JSON object.
 - `http(url)` without a `Client` waits as long as `Timeouts` says, not as long as Ember's defaults.
 
+### Removed
+
+- `RequestCorrelator.requestUntimed`, which nothing used.
+
 ### Performance
 
 - WebSocket replies are sent at once. TCP held each one back for over 40 ms, so calls per second
-  over 8 local connections rise from about 170 to about 2,000.
+  over 8 local connections rise from about 170 to several thousand.
 
 ### Fixed
 
+- **A `Schema.bijection` that throws, such as `UUID.fromString`, turned a wrong argument into an
+  internal error.** It is now refused like any other wrong argument.
+- `null` for an argument with a default is taken as the default. Models often send it for what they
+  leave out.
+- Wrong numbers and booleans are refused with the value and the expected type, not just `Int`.
+- Resource templates match what RFC 6570 expands them to: `{+path}` may contain slashes, and
+  `{?q}`, `{&q}`, `{#x}`, `{/x}`, `{.x}` and `{;x}` may be absent.
+- `listAllTools` and its siblings never ended when a server repeated a page cursor. They now fail.
 - **WebSocket connections broke after 60 seconds without messages**, also while a tool was running.
   The server now pings its clients.
 - **2026-07-28 tool calls over HTTP failed after 45 seconds**, or 60 without progress, with the
