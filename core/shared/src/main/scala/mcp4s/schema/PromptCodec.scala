@@ -16,6 +16,7 @@
 
 package mcp4s.schema
 
+import io.circe.Json
 import mcp4s.protocol.PromptArgument
 
 /** Interprets a [[Schema]] as MCP prompt arguments.
@@ -33,13 +34,6 @@ private[mcp4s] object PromptCodec:
       case Bijection(underlying, _, _) => structOf(underlying)
       case lz: Lazily[?]               => structOf(lz.underlying)
       case _                           => None
-
-  private def isOptional(schema: Schema[?]): Boolean =
-    schema match
-      case _: Optional[?]              => true
-      case Bijection(underlying, _, _) => isOptional(underlying)
-      case lz: Lazily[?]               => isOptional(lz.underlying)
-      case _                           => false
 
   /** Prompt-argument metadata for a schema. Non-struct schemas expose no arguments. */
   def arguments[A](schema: Schema[A]): List[PromptArgument] =
@@ -80,8 +74,8 @@ private[mcp4s] object PromptCodec:
             acc.flatMap(values => decodeArgument(field, args.get(field.label)).map(values :+ _))
           }
           .map(struct.make)
-      case Bijection(underlying, to, _)     => decode(underlying, args).map(to)
-      case lz: Lazily[A]                    => decode(lz.underlying, args)
+      case Bijection(underlying, to, _) => decode(underlying, args).flatMap(SchemaCodec.convert(to))
+      case lz: Lazily[A]                => decode(lz.underlying, args)
       case Primitive(PrimitiveTag.PUnit, _) => Right(().asInstanceOf[A])
       case _                                =>
         Left(s"Prompt input schemas must be case classes; got ${schema.getClass.getSimpleName}")
@@ -94,11 +88,10 @@ private[mcp4s] object PromptCodec:
       case Some(value) => parseString(field.schema, value)
       case None        =>
         field.default match
-          case Some(default) => Right(default)
-          case None          =>
-            field.schema match
-              case _: Optional[?] => Right(None.asInstanceOf[B])
-              case _              => Left(s"Missing required argument: ${field.label}")
+          case Some(default)                    => Right(default)
+          case None if isOptional(field.schema) =>
+            field.schema.decoder.decodeJson(Json.Null).left.map(_.getMessage)
+          case None => Left(s"Missing required argument: ${field.label}")
 
   /** Parse a single string argument according to its schema. */
   private def parseString[B](schema: Schema[B], value: String): Either[String, B] =
@@ -114,8 +107,9 @@ private[mcp4s] object PromptCodec:
           .toRight(
             s"'$value' is not a valid $name; expected one of: ${values.map(_.label).mkString(", ")}"
           )
-      case Bijection(underlying, to, _) => parseString(underlying, value).map(to)
-      case lz: Lazily[B]                => parseString(lz.underlying, value)
+      case Bijection(underlying, to, _) =>
+        parseString(underlying, value).flatMap(SchemaCodec.convert(to))
+      case lz: Lazily[B] => parseString(lz.underlying, value)
       // Structured values (lists, maps, nested objects, unions) parse from a JSON string.
       case other => parseJson(other, value, "JSON")
 

@@ -196,7 +196,17 @@ object Schema:
 
   given stringMap[V](using v: Schema[V]): Schema[Map[String, V]] = StringMap(v)
 
-  /** Explicit bijection constructor for wrapper types. */
+  /** Whether a value may be absent: an `Option`, also inside a bijection or a deferred schema. */
+  private[schema] def isOptional(schema: Schema[?]): Boolean =
+    schema match
+      case _: Optional[?]              => true
+      case Bijection(underlying, _, _) => isOptional(underlying)
+      case lz: Lazily[?]               => isOptional(lz.underlying)
+      case _                           => false
+
+  /** Explicit bijection constructor for wrapper types. A value that `to` does not accept is refused
+    * with the message of the exception it throws.
+    */
   def bijection[A, B](using s: Schema[A])(to: A => B, from: B => A): Schema[B] =
     Bijection(s, to, from)
 
@@ -247,6 +257,7 @@ object Schema:
         desc
       )
     else
+      checkDiscriminator[m.MirroredElemTypes]
       val altSchemas = summonFieldSchemas[m.MirroredElemTypes]
       val alts = labels.zip(altSchemas).map((l, s) => Alt[A, Any](l, s.asInstanceOf[Schema[Any]]))
       Union[A](name, alts.toVector, a => m.ordinal(a), description = desc)
@@ -280,6 +291,28 @@ object Schema:
     inline erasedValue[T] match
       case _: EmptyTuple => Nil
       case _: (t *: ts)  => schemaOf[t] :: summonFieldSchemas[ts]
+
+  /** Refuse a case with a field that has the name of the discriminator: its value would be lost. */
+  private inline def checkDiscriminator[Cases <: Tuple]: Unit =
+    inline erasedValue[Cases] match
+      case _: EmptyTuple => ()
+      case _: (t *: ts)  =>
+        summonFrom {
+          case _: Schema[`t`]           => ()
+          case m: Mirror.ProductOf[`t`] => checkLabels[m.MirroredElemLabels]
+          case _                        => ()
+        }
+        checkDiscriminator[ts]
+
+  private inline def checkLabels[Labels <: Tuple]: Unit =
+    inline erasedValue[Labels] match
+      case _: EmptyTuple     => ()
+      case _: ("type" *: ts) =>
+        error(
+          "Cannot derive Schema: a case of this type has a field named `type`, which is the " +
+            "field that tells the cases apart. Rename it."
+        )
+      case _: (t *: ts) => checkLabels[ts]
 
   private inline def allSingletons[T <: Tuple]: Boolean =
     inline erasedValue[T] match
