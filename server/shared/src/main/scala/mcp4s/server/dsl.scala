@@ -20,7 +20,7 @@ import cats.Applicative
 import cats.data.OptionT
 import cats.effect.Concurrent
 import cats.syntax.all.*
-import io.circe.Json
+import io.circe.{CursorOp, Json}
 import mcp4s.protocol.*
 import mcp4s.schema.{PromptCodec, PromptEndpoint, ToolEndpoint}
 
@@ -110,7 +110,7 @@ object dsl:
     /** Attach an effectful handler. */
     def handle[F[_]: Concurrent](f: I => F[O]): Tools[F] =
       Tools.single(e.toTool) { json =>
-        decodeInput(e, json).flatMap(i => f(i).map(e.outputEncoder.encode))
+        withInput(e, json)(i => f(i).map(e.outputEncoder.encode))
       }
 
     /** Attach an effectful handler that also receives the [[ToolContext]] (sampling, elicitation,
@@ -118,7 +118,7 @@ object dsl:
       */
     def handleWith[F[_]: Concurrent](f: (I, ToolContext[F]) => F[O]): Tools[F] =
       Tools.singleWithContext(e.toTool) { (json, ctx) =>
-        decodeInput(e, json).flatMap(i => f(i, ctx).map(e.outputEncoder.encode))
+        withInput(e, json)(i => f(i, ctx).map(e.outputEncoder.encode))
       }
 
     /** Attach a streaming handler. On the plain request/response call path the last emitted value
@@ -126,19 +126,28 @@ object dsl:
       */
     def stream[F[_]: Concurrent](f: I => fs2.Stream[F, O]): Tools[F] =
       Tools.single(e.toTool) { json =>
-        decodeInput(e, json).flatMap(i => f(i).map(e.outputEncoder.encode).compile.lastOrError)
+        withInput(e, json)(i => f(i).map(e.outputEncoder.encode).compile.lastOrError)
       }
 
     /** Attach a streaming handler that also receives the [[ToolContext]]. */
     def streamWith[F[_]: Concurrent](f: (I, ToolContext[F]) => fs2.Stream[F, O]): Tools[F] =
       Tools.singleWithContext(e.toTool) { (json, ctx) =>
-        decodeInput(e, json).flatMap(i => f(i, ctx).map(e.outputEncoder.encode).compile.lastOrError)
+        withInput(e, json)(i => f(i, ctx).map(e.outputEncoder.encode).compile.lastOrError)
       }
 
-  private def decodeInput[F[_]: Concurrent, I, O](e: ToolEndpoint[I, O], json: Json): F[I] =
+  /** Run a tool's handler on its decoded arguments. Arguments that do not fit the schema are
+    * answered with an `isError` result (SEP-1303): hosts show the model a tool's results, so it can
+    * correct them, but not necessarily protocol errors.
+    */
+  private def withInput[F[_]: Concurrent, I, O](e: ToolEndpoint[I, O], json: Json)(
+      run: I => F[ToolResult]
+  ): F[ToolResult] =
     e.inputSchema.decoder.decodeJson(json) match
-      case Right(i)  => i.pure[F]
-      case Left(err) => McpError.InvalidToolArguments(e.name, err.getMessage).raiseError[F, I]
+      case Right(i)  => run(i)
+      case Left(err) =>
+        val path   = CursorOp.opsToPath(err.history).stripPrefix(".")
+        val detail = if path.isEmpty then err.message else s"$path: ${err.message}"
+        error(McpError.InvalidToolArguments(e.name, detail).message).pure[F]
 
   // === Prompt Handler Attachment ===
 

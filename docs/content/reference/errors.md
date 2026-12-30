@@ -7,8 +7,8 @@ with `isError` set. The model can read it and react, for example by retrying wit
 arguments or asking the user. The spec asks for input validation failures to be reported this
 way rather than as protocol errors, so that the model can correct itself.
 
-**Protocol errors are `McpError` values.** Examples are an unknown tool, arguments that failed
-schema decoding, a method the server does not support, and a request that was cancelled or timed
+**Protocol errors are `McpError` values.** Examples are an unknown tool, prompt arguments that
+failed schema decoding, a method the server does not support, and a request that was cancelled or timed
 out. On the server, they become JSON-RPC error responses with the standard codes. On the client,
 they are raised.
 
@@ -17,7 +17,7 @@ they are raised.
 | -32700 | Parse error | Malformed JSON |
 | -32600 | Invalid request | `NotInitialized`, `ProtocolVersionMismatch`, `SamplingNotSupported` |
 | -32601 | Method not found | `MethodNotFound`, task support violations |
-| -32602 | Invalid params | `InvalidToolArguments`, `ToolNotFound`, `ResourceNotFound`, `PromptNotFound`, unknown task |
+| -32602 | Invalid params | `InvalidPromptArguments`, `ToolNotFound`, `ResourceNotFound`, `PromptNotFound`, unknown task |
 | -32603 | Internal error | `InternalError`, uncaught exceptions from handlers |
 | -32800 | Request cancelled | `RequestCancelled` |
 
