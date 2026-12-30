@@ -26,7 +26,16 @@ import io.circe.Json
 /** Content that can appear in sampling messages Includes text, image, audio, and tool use/result
   * blocks
   */
-sealed trait SamplingContent
+sealed trait SamplingContent:
+
+  /** The single blocks this consists of: the content itself, or the parts of [[SamplingContents]].
+    */
+  def blocks: List[SamplingContent] = List(this)
+
+/** Several blocks in one message, such as text followed by the calls of two tools. */
+final case class SamplingContents(
+    override val blocks: List[SamplingContent]
+) extends SamplingContent
 
 final case class SamplingTextContent(
     text: String
@@ -81,12 +90,11 @@ final case class ModelHint(
     name: Option[String] = None
 )
 
-/** Tool choice specification Spec ref: schema.ts ToolChoice
+/** Whether the model may, must or must not use the tools it is given. Spec ref: schema.ts
+  * ToolChoice
   */
 enum ToolChoice:
-  case Auto
-  case None
-  case Specific(name: String)
+  case Auto, Required, None
 
 /** Parameters for sampling/createMessage request Spec ref: schema.ts CreateMessageRequestParams
   */

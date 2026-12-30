@@ -38,6 +38,8 @@ final case class ElicitFormParams(
 ) extends ElicitParams
 
 /** URL-based elicitation parameters Spec ref: schema.ts ElicitRequestURLParams
+  *
+  * `elicitationId` is empty when the server sent none: the 2026-07-28 revision has dropped it.
   */
 final case class ElicitUrlParams(
     message: String,
@@ -61,6 +63,5 @@ final case class ElicitResult(
   * elicitation completed Spec ref: schema.ts ElicitationCompleteNotification
   */
 final case class ElicitationCompleteParams(
-    elicitationId: String,
-    result: ElicitResult
+    elicitationId: String
 )

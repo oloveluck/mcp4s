@@ -112,7 +112,7 @@ object Codecs:
 
   given Decoder[JsonRpcErrorResponse] = Decoder.instance: cursor =>
     for
-      id    <- cursor.get[RequestId]("id")
+      id    <- cursor.getOrElse[RequestId]("id")(RequestId.NullId)
       error <- cursor.get[JsonRpcError]("error")
     yield JsonRpcErrorResponse(id, error)
 
@@ -130,8 +130,9 @@ object Codecs:
       case (true, true, false, false)  => cursor.as[JsonRpcRequest]
       case (false, true, false, false) => cursor.as[JsonRpcNotification]
       case (true, false, true, false)  => cursor.as[JsonRpcResponse]
-      case (true, false, false, true)  => cursor.as[JsonRpcErrorResponse]
-      case _                           =>
+      // An error about a request whose id could not be read may come without one.
+      case (_, false, false, true) => cursor.as[JsonRpcErrorResponse]
+      case _                       =>
         Left(DecodingFailure("Invalid JSON-RPC message structure", cursor.history))
 
   // === Common Types ===
@@ -651,14 +652,18 @@ object Codecs:
       "isError"   -> Json.fromBoolean(trc.isError)
     )
 
-  given Encoder[SamplingContent] = Encoder.instance:
+  private val encodeSamplingBlock: Encoder[SamplingContent] = Encoder.instance:
     case stc: SamplingTextContent  => stc.asJson
     case sic: SamplingImageContent => sic.asJson
     case sac: SamplingAudioContent => sac.asJson
     case tuc: ToolUseContent       => tuc.asJson
     case trc: ToolResultContent    => trc.asJson
+    case nested: SamplingContents  =>
+      nested.blocks.flatMap(_.blocks).map(encodeSamplingBlock(_)).asJson
 
-  given Decoder[SamplingContent] = Decoder.instance: cursor =>
+  given Encoder[SamplingContent] = encodeSamplingBlock
+
+  private val samplingBlock: Decoder[SamplingContent] = Decoder.instance: cursor =>
     cursor
       .get[String]("type")
       .flatMap:
@@ -689,6 +694,16 @@ object Codecs:
         case other =>
           Left(DecodingFailure(s"Unknown sampling content type: $other", cursor.history))
 
+  // The spec allows a single block or a list of them.
+  given Decoder[SamplingContent] = Decoder.instance: cursor =>
+    if cursor.value.isArray then
+      cursor
+        .as(using Decoder.decodeList(using samplingBlock))
+        .map:
+          case List(only) => only
+          case several    => SamplingContents(several)
+    else samplingBlock(cursor)
+
   given Encoder[SamplingMessage] = Encoder.instance: sm =>
     objWithoutNulls(
       "role"    -> sm.role.asJson,
@@ -709,20 +724,22 @@ object Codecs:
   given Encoder[ModelPreferences] = derivedEncoder[ModelPreferences]
   given Decoder[ModelPreferences] = deriveDecoder
 
-  given Encoder[ToolChoice] = Encoder.instance:
-    case ToolChoice.Auto           => Json.obj("type" -> Json.fromString("auto"))
-    case ToolChoice.None           => Json.obj("type" -> Json.fromString("none"))
-    case ToolChoice.Specific(name) =>
-      Json.obj("type" -> Json.fromString("tool"), "name" -> Json.fromString(name))
+  given Encoder[ToolChoice] = Encoder.instance: choice =>
+    val mode = choice match
+      case ToolChoice.Auto     => "auto"
+      case ToolChoice.Required => "required"
+      case ToolChoice.None     => "none"
+    Json.obj("mode" -> Json.fromString(mode))
 
   given Decoder[ToolChoice] = Decoder.instance: cursor =>
     cursor
-      .get[String]("type")
+      .get[Option[String]]("mode")
       .flatMap:
-        case "auto" => Right(ToolChoice.Auto)
-        case "none" => Right(ToolChoice.None)
-        case "tool" => cursor.get[String]("name").map(ToolChoice.Specific(_))
-        case other  => Left(DecodingFailure(s"Unknown tool choice type: $other", cursor.history))
+        case Some("auto") | None => Right(ToolChoice.Auto)
+        case Some("required")    => Right(ToolChoice.Required)
+        case Some("none")        => Right(ToolChoice.None)
+        case Some(other)         =>
+          Left(DecodingFailure(s"Unknown tool choice mode: $other", cursor.history))
 
   given Encoder[CreateMessageParams] = derivedEncoder[CreateMessageParams]
   given Decoder[CreateMessageParams] = deriveDecoder
@@ -755,11 +772,14 @@ object Codecs:
     )
 
   given Encoder[ElicitUrlParams] = Encoder.instance: eup =>
-    Json.obj(
-      "mode"          -> Json.fromString("url"),
-      "message"       -> Json.fromString(eup.message),
-      "elicitationId" -> Json.fromString(eup.elicitationId),
-      "url"           -> Json.fromString(eup.url)
+    Json.fromFields(
+      List(
+        "mode"    -> Json.fromString("url"),
+        "message" -> Json.fromString(eup.message),
+        "url"     -> Json.fromString(eup.url)
+      ) ++ Option.when(eup.elicitationId.nonEmpty)(
+        "elicitationId" -> Json.fromString(eup.elicitationId)
+      )
     )
 
   given Encoder[ElicitParams] = Encoder.instance:
@@ -773,7 +793,7 @@ object Codecs:
         case Some("url") =>
           for
             message       <- cursor.get[String]("message")
-            elicitationId <- cursor.get[String]("elicitationId")
+            elicitationId <- cursor.getOrElse[String]("elicitationId")("")
             url           <- cursor.get[String]("url")
           yield ElicitUrlParams(message, elicitationId, url)
         case _ => // Default to form mode
@@ -805,17 +825,8 @@ object Codecs:
       content <- cursor.get[Option[Map[String, Json]]]("content")
     yield ElicitResult(action, content)
 
-  given Encoder[ElicitationCompleteParams] = Encoder.instance: ecp =>
-    Json.obj(
-      "elicitationId" -> Json.fromString(ecp.elicitationId),
-      "result"        -> ecp.result.asJson
-    )
-
-  given Decoder[ElicitationCompleteParams] = Decoder.instance: cursor =>
-    for
-      elicitationId <- cursor.get[String]("elicitationId")
-      result        <- cursor.get[ElicitResult]("result")
-    yield ElicitationCompleteParams(elicitationId, result)
+  given Encoder[ElicitationCompleteParams] = derivedEncoder[ElicitationCompleteParams]
+  given Decoder[ElicitationCompleteParams] = deriveDecoder
 
   // === Stateless protocol (2026-07-28) ===
 

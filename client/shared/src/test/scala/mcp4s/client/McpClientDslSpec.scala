@@ -138,7 +138,7 @@ class McpClientDslSpec extends CatsEffectSuite:
     )
 
     val completeParams =
-      ElicitationCompleteParams("test-id", ElicitResult(ElicitAction.Accept, None))
+      ElicitationCompleteParams("test-id")
 
     for _ <- elicitation.onComplete(completeParams)
     yield assert(completeCalled)
