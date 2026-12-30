@@ -111,6 +111,11 @@ handled under a supervisor scoped to the connection. A handler still running whe
 closes is cancelled rather than leaked, and a handler waiting for a sampling answer does not
 block the frame that carries it.
 
+The server pings each client every 30 seconds (`WebSocketConfig.keepAliveInterval`). That keeps
+proxies and the server itself from closing a quiet connection, for example during a slow tool
+call, and disconnects clients that no longer answer. If you mount `WebSocketTransport.routes` in a
+server of your own, its idle timeout must be longer than this interval.
+
 Browsers let any web page open a WebSocket to any host. The server therefore checks the `Origin`
 of an upgrade by the same rule as HTTP, and refuses a foreign one with `403`. List the origins of
 your own pages in `WebSocketConfig.allowedOrigins`.

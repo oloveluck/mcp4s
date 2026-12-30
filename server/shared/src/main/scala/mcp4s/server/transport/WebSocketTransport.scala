@@ -52,7 +52,11 @@ final case class WebSocketConfig(
     /** Origins whose web pages may connect, besides localhost ones on a localhost binding. */
     allowedOrigins: Set[String] = Set.empty,
     /** How long [[WebSocketTransport.serve]] lets running requests finish when it stops. */
-    shutdownTimeout: FiniteDuration = 30.seconds
+    shutdownTimeout: FiniteDuration = 30.seconds,
+    /** How often clients are pinged, so that quiet connections are not closed as idle. A client
+      * that no longer answers is disconnected.
+      */
+    keepAliveInterval: FiniteDuration = 30.seconds
 )
 
 object WebSocketConfig:
@@ -143,6 +147,8 @@ object WebSocketTransport:
           Router("/" -> routes(server, wsb, config, Some(shutdown))).orNotFound
         )
         .withShutdownTimeout(GracefulShutdown.FlushTimeout)
+        // Pongs count as traffic, so this only ends connections whose client is gone.
+        .withIdleTimeout((config.keepAliveInterval * 2).max(1.minute))
         .build
       _ <- CatsResource.onFinalize(shutdown.awaitIdle(config.shutdownTimeout) *> shutdown.close)
     yield httpServer
@@ -191,7 +197,11 @@ object WebSocketTransport:
             }
 
         // The end of the server goes through the queue, behind the replies already in it.
-        val closing  = WebSocketFrame.Close(1001).liftTo[F].flatMap(outQueue.offer)
+        val closing = WebSocketFrame.Close(1001).liftTo[F].flatMap(outQueue.offer)
+        // A full queue means that there is traffic already.
+        val pings = Stream
+          .awakeEvery[F](config.keepAliveInterval)
+          .evalMap(_ => outQueue.tryOffer(WebSocketFrame.Ping()))
         val outgoing = Stream
           .fromQueueUnterminated(outQueue)
           .takeWhile {
@@ -199,6 +209,7 @@ object WebSocketTransport:
             case _                       => true
           }
           .concurrently(Stream.exec(shutdown.traverse_(_.closed *> closing)))
+          .concurrently(pings)
         wsb.build(outgoing, receive)
     yield response
 
