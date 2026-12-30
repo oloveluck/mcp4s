@@ -26,7 +26,14 @@ import org.typelevel.otel4s.trace.Tracer
 import mcp4s.RequestCorrelator
 import mcp4s.protocol.*
 import mcp4s.protocol.Codecs.given
-import mcp4s.server.{Dispatcher, ElicitationRequester, SamplingRequester, Server, ToolContext}
+import mcp4s.server.{
+  ChangeStreams,
+  Dispatcher,
+  ElicitationRequester,
+  SamplingRequester,
+  Server,
+  ToolContext
+}
 
 import scala.concurrent.duration.*
 
@@ -128,27 +135,23 @@ private[transport] object ServerSession:
       _ <- dispatcherDef.complete(dispatcher)
       // Resource changes the client subscribed to become notifications/resources/updated on
       // the standalone channel. Runs for the session's lifetime.
-      changes <- server.resourceChanges
-        .evalMap { uri =>
-          dispatcher.subscriptions.flatMap { subscribed =>
-            if subscribed.contains(uri) then
-              outbound.standalone(
-                JsonRpcNotification(
-                  McpMethod.ResourcesUpdated,
-                  Some(Json.obj("uri" -> Json.fromString(uri)))
-                )
-              )
-            else Async[F].unit
-          }
-        }
-        // List changes go to every initialized session as notifications/.../list_changed.
-        .merge(server.listChanges.evalMap { change =>
-          dispatcher.protocolVersion.flatMap { v =>
-            Async[F].whenA(v.isDefined)(
-              outbound.standalone(JsonRpcNotification(change.notificationMethod, None))
-            )
-          }
-        })
+      updated = ChangeStreams
+        .retrying("resourceChanges", server.resourceChanges)
+        .evalFilter(uri => dispatcher.subscriptions.map(_.contains(uri)))
+        .map(uri =>
+          JsonRpcNotification(
+            McpMethod.ResourcesUpdated,
+            Some(Json.obj("uri" -> Json.fromString(uri)))
+          )
+        )
+      // List changes go to every initialized session as notifications/.../list_changed.
+      listChanged = ChangeStreams
+        .retrying("listChanges", server.listChanges)
+        .evalFilter(_ => dispatcher.protocolVersion.map(_.isDefined))
+        .map(change => JsonRpcNotification(change.notificationMethod, None))
+      changes <- ChangeStreams
+        .coalesce(None, updated.merge(listChanged))
+        .evalMap(outbound.standalone)
         .compile
         .drain
         .start
