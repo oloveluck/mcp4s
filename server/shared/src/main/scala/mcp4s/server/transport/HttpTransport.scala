@@ -330,12 +330,19 @@ object HttpTransport:
       if !sessions.stateful then sessions.create.map(Right(_))
       else
         (sessionId(req), isInitialize) match
-          case (None, true)  => sessions.create.map(Right(_))
+          case (None, true)  => createSession(message)
           case (Some(id), _) => lookupSession(id)
           case (None, false) =>
             BadRequest(
               errorBody(requestIdOf(message), invalidSession("Missing Mcp-Session-Id header"))
             ).map(Left(_))
+
+    /** The server may have as many sessions as it allows; one of them has to end first. */
+    private def createSession(message: JsonRpcMessage): F[Either[Response[F], HttpSession[F]]] =
+      sessions.create.map(_.asRight[Response[F]]).recoverWith { case err: McpError =>
+        ServiceUnavailable(errorBody(requestIdOf(message), McpError.toJsonRpcError(err)))
+          .map(Left(_))
+      }
 
     private def dispatch(
         req: Request[F],
