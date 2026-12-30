@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `WebSocketConfig.allowedOrigins`: origins whose web pages may connect.
+
+### Changed
+
+- **WebSocket upgrades with a foreign `Origin` are refused with `403`** when the server is bound to
+  localhost or `0.0.0.0` (the default). A browser app served from another host needs its origin in
+  `WebSocketConfig.allowedOrigins`. Clients that are not browsers are not affected.
+- With `HttpConfig.enableSessions = false`, what needs a session of the client's own is no longer
+  offered: resource subscriptions, change notifications, the GET stream (`405`) and `tasks/list`.
+  `logging/setLevel` is accepted but changes nothing.
+- The client handles notifications beside its receive loop, still one at a time and in order. A
+  request's result can now arrive before the handler of an earlier notification has finished.
+- The ids of 2025-11-25 tasks are random UUIDs.
+
+### Fixed
+
+- **Any web page could connect to a local WebSocket server**, because `Origin` was not checked.
+- **A failing client handler no longer breaks the connection.** When a notification handler or
+  progress callback failed, or an answer to the server could not be delivered, the client stopped
+  receiving, and later requests ran into their timeout. Such errors are now printed to stderr.
+- A slow sampling, elicitation or notification handler no longer holds up the client's other
+  messages, and handlers can use the connection themselves.
+- Client requests on a closed connection fail at once instead of after the timeout.
+- With `HttpConfig.enableSessions = false`, a client could silence another client's log messages,
+  receive messages meant for it on the GET stream, and list or guess its tasks.
+- A cancellation that arrived just as a handler started was lost, and the handler ran on (a
+  regression in 0.5.0). On stdio and WebSocket, some answered 2026-07-28 requests were also kept in
+  memory until the connection closed.
+- An HTTP session no longer expires while its client has a stream open.
+- A 2026-07-28 HTTP request that is cancelled before its response starts stops its handler.
+- A WebSocket request that never completes the upgrade no longer leaves a session running.
+
 ## 0.5.0 - 2026-12-30
 
 Tasks on MCP 2026-07-28: the server and client implement the `io.modelcontextprotocol/tasks`
