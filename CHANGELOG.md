@@ -6,8 +6,9 @@
 
 - `WebSocketConfig.allowedOrigins`: origins whose web pages may connect.
 - `HttpConfig.allowedHosts`: host names the server answers to besides localhost.
-- `shutdownTimeout` in `HttpConfig` and `WebSocketConfig`: how long running requests may take to
-  finish when a server stops.
+- `shutdownTimeout` in `HttpConfig`, `WebSocketConfig` and `StdioConfig`: how long running requests
+  may take to finish when a server stops.
+- `StdioTransportConfig.shutdownTimeout`: how long a server may take to end by itself.
 
 ### Changed
 
@@ -22,6 +23,10 @@
 - The ids of 2025-11-25 tasks are random UUIDs.
 - A client request that times out is cancelled on the server, and a tool that gives up on a sampling
   or elicitation request cancels it on the client.
+- The stdio client ends a server by closing its stdin, and terminates it only if it is still running
+  after 2 seconds. It used to terminate it at once, before it could clean up.
+- A 2026-07-28 change notification that a client has not read yet is not sent again when the same
+  thing changes once more.
 
 ### Performance
 
@@ -34,6 +39,16 @@
   `HttpConfig.allowedHosts`; the error message now says so.
 - **Stopping a server took 30 seconds while any client was connected.** Idle connections no longer
   hold it up.
+- **A stdio server could keep running after its client was gone**, when a subscription was open, a
+  tool was stuck or a tool was waiting for the client.
+- On stdio, as many tools waiting for the client as `maxConcurrentRequests` kept its answers from
+  being read.
+- A client that stopped reading its 2026-07-28 change notifications held them up for every other
+  client.
+- Servers combined with `|+|` hid the right server's resource subscriptions and list changes if the
+  left one had resources, tools or prompts without them.
+- A `tools/call` refused for its `requestState` left a task behind, which counted towards `maxTasks`
+  until it expired.
 - The client ignored a server's cancellation of a sampling or elicitation request. Its handler is
   now stopped.
 - **Any web page could connect to a local WebSocket server**, because `Origin` was not checked.
