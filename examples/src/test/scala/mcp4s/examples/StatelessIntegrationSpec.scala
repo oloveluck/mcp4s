@@ -261,14 +261,13 @@ class StatelessIntegrationSpec extends CatsEffectSuite:
     connected().use { (conn, _, seen) =>
       def logs = seen.get.map(_.collect { case ServerNotification.Log(m) => m.level })
       for
-        _       <- conn.callTool("chatty", Json.obj())
-        silent  <- logs
-        _       <- conn.setLogLevel(LogLevel.Error)
-        _       <- conn.callTool("chatty", Json.obj())
-        errored <- logs
-      yield
-        assertEquals(silent, Nil)
-        assertEquals(errored, List(LogLevel.Error))
+        _ <- conn.callTool("chatty", Json.obj())
+        _ <- conn.setLogLevel(LogLevel.Error)
+        _ <- conn.callTool("chatty", Json.obj())
+        // Notifications are handled in order, but may still be on their way when a call returns. A
+        // log from the first call would come before this one.
+        received <- logs.iterateUntil(_.nonEmpty).timeout(5.seconds)
+      yield assertEquals(received, List(LogLevel.Error))
     }
   }
 

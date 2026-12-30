@@ -46,7 +46,9 @@ import scala.concurrent.duration.*
   *
   * @param enableSessions
   *   issue an `Mcp-Session-Id` per client and keep per-client protocol state. When false the
-  *   transport is stateless: one dispatcher serves every client and no session header is used.
+  *   transport is stateless: one dispatcher serves every client and no session header is used. What
+  *   needs a session of the client's own is then not offered: resource subscriptions, change
+  *   notifications, the GET stream, `tasks/list`, and an effect of `logging/setLevel`.
   * @param allowedOrigins
   *   `Origin` values accepted in addition to the localhost origins that are always accepted on a
   *   localhost binding. Requests with any other `Origin` are refused with 403.
@@ -111,44 +113,7 @@ object HttpTransport:
   /** JSON-RPC error code for invalid session */
   private val InvalidSessionErrorCode = -32000
 
-  /** Valid localhost patterns for DNS rebinding protection */
-  private val LocalhostPatterns = Set("localhost", "127.0.0.1", "[::1]", "::1")
-
   private val SseMediaType = MediaType.`text/event-stream`
-
-  /** Check if a host configuration indicates localhost binding */
-  private def isLocalhostBinding(host: Host): Boolean =
-    val hostStr = host.toString
-    hostStr == "localhost" || hostStr == "127.0.0.1" || hostStr == "::1" || hostStr == "[::1]" || hostStr == "0.0.0.0"
-
-  private def hostnameOf(hostHeader: String): String =
-    // "[::1]:3000" keeps its brackets; "localhost:3000" drops the port.
-    if hostHeader.startsWith("[") then hostHeader.takeWhile(_ != ']') + "]"
-    else hostHeader.split(":").head.toLowerCase
-
-  /** DNS rebinding protection: on a localhost binding the `Host` header must name localhost. */
-  private def isValidHostHeader[F[_]](req: Request[F], config: HttpConfig): Boolean =
-    !isLocalhostBinding(config.host) ||
-      req.headers.get(CIString("Host")).map(_.head.value).forall { h =>
-        LocalhostPatterns.contains(hostnameOf(h))
-      }
-
-  /** Origin validation (spec: MUST validate; invalid Origin → 403). Explicitly allowed origins
-    * always pass; on a localhost binding, localhost origins pass too; elsewhere, without an
-    * allowlist, any Origin passes (the deployment is expected to front this with its own policy).
-    */
-  private def isValidOrigin[F[_]](req: Request[F], config: HttpConfig): Boolean =
-    req.headers.get(CIString("Origin")).map(_.head.value).forall { origin =>
-      config.allowedOrigins.contains(origin) || {
-        val originHost = Uri
-          .fromString(origin)
-          .toOption
-          .flatMap(_.host)
-          .map(h => hostnameOf(h.value.toLowerCase))
-        if isLocalhostBinding(config.host) then originHost.exists(LocalhostPatterns.contains)
-        else config.allowedOrigins.isEmpty
-      }
-    }
 
   /** Check if request accepts SSE responses */
   private def acceptsSSE[F[_]](req: Request[F]): Boolean =
@@ -269,7 +234,9 @@ object HttpTransport:
     private def guarded(req: Request[F], method: String)(
         handle: Span[F] => F[Response[F]]
     ): F[Response[F]] =
-      if !isValidHostHeader(req, config) || !isValidOrigin(req, config) then
+      if !LocalBinding.isValidHost(req, config.host) ||
+        !LocalBinding.isValidOrigin(req, config.host, config.allowedOrigins)
+      then
         Forbidden(
           JsonRpcErrorResponse(
             RequestId.NullId,
@@ -467,7 +434,7 @@ object HttpTransport:
         outcome   <- Deferred[F, StatelessHandler.Outcome[F]]
         emit = (m: JsonRpcMessage) =>
           if sse then streaming.complete(()) *> queue.offer(Some(m)) else F.unit
-        fiber <- stateless
+        handler = stateless
           .handle(request, emit)
           .flatTap(outcome.complete)
           .flatMap {
@@ -475,8 +442,12 @@ object HttpTransport:
               queue.offer(Some(msg)) *> queue.offer(None)
             case StatelessHandler.Outcome.Listen(_, _) => F.unit
           }
-          .start
-        raced <- F.race(streaming.get, outcome.get)
+        // Until there is a response whose end can stop the handler, cancelling the request does.
+        (fiber, raced) <- F.uncancelable { poll =>
+          handler.start.flatMap { fiber =>
+            F.onCancel(poll(F.race(streaming.get, outcome.get)), fiber.cancel).tupleLeft(fiber)
+          }
+        }
         // Both can finish together: once any notification is queued, the reply must follow it on
         // the stream rather than replace it with a bare JSON body.
         started <- streaming.tryGet
@@ -608,7 +579,9 @@ object HttpTransport:
     // === GET (standalone stream) ===
 
     private def handleGet(req: Request[F]): F[Response[F]] =
-      if !acceptsSSE(req) then
+      // The one stream of a shared session would carry every client's messages to whoever opened it.
+      if !sessions.stateful then MethodNotAllowed(Allow(Method.POST))
+      else if !acceptsSSE(req) then
         NotAcceptable(
           errorBody(
             RequestId.NullId,
@@ -635,7 +608,7 @@ object HttpTransport:
     // === DELETE (session termination) ===
 
     private def handleDelete(req: Request[F]): F[Response[F]] =
-      if !sessions.stateful then MethodNotAllowed(Allow(Method.POST, Method.GET))
+      if !sessions.stateful then MethodNotAllowed(Allow(Method.POST))
       else withSession(req)(session => sessions.remove(session.id) *> Ok())
 
     // === Helpers ===

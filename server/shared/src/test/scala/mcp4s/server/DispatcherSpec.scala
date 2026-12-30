@@ -25,6 +25,8 @@ import mcp4s.protocol.*
 import mcp4s.protocol.Codecs.given
 import munit.CatsEffectSuite
 
+import scala.concurrent.duration.*
+
 class DispatcherSpec extends CatsEffectSuite:
 
   given Tracer[IO] = Tracer.noop[IO]
@@ -632,6 +634,20 @@ class DispatcherSpec extends CatsEffectSuite:
           assertEquals(id, callRun.id)
           assertEquals(error.code, JsonRpcErrorCode.RequestCancelled)
         case other => fail(s"expected a cancellation error, got $other")
+  }
+
+  test("a request can be cancelled from the moment its handler runs") {
+    val attempt =
+      for
+        started  <- Deferred[IO, Unit]
+        d        <- initialized(serverRunning(started.complete(()) *> IO.never[ToolResult]))
+        call     <- d.dispatch(callRun).start
+        _        <- started.get
+        _        <- d.dispatch(cancelRun)
+        response <- call.joinWithNever.timeoutTo(2.seconds, call.cancel.as(None))
+      yield response.isDefined
+    // A cancellation lost to a race shows up only once in many attempts.
+    attempt.replicateA(3000).map(answered => assertEquals(answered.count(!_), 0))
   }
 
   test("notifications/cancelled returns without waiting for the handler to clean up") {

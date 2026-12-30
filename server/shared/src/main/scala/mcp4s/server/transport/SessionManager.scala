@@ -27,7 +27,8 @@ import scala.concurrent.duration.*
 
 /** Configuration for HTTP sessions */
 final case class SessionConfig(
-    /** Session timeout - sessions are removed after this duration of inactivity */
+    /** Session timeout - sessions are removed after this duration without a request or open stream
+      */
     timeout: FiniteDuration = 30.minutes,
     /** Maximum queue size for outgoing messages (bounded queue with backpressure) */
     maxQueueSize: Int = 1000,

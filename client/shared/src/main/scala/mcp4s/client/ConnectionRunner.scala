@@ -17,7 +17,7 @@
 package mcp4s.client
 
 import cats.effect.{Async, Ref, Resource}
-import cats.effect.std.Queue
+import cats.effect.std.{Queue, Supervisor}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import fs2.Stream
@@ -41,7 +41,12 @@ import mcp4s.transport.{McpChannel, Timeouts}
   *     client's [[McpClient.onNotification]],
   *   - opens the connection in the era the [[ProtocolPreference]] asks for: `server/discover` for
   *     the stateless protocol (2026-07-28), or the `initialize` handshake, and
-  *   - fails all in-flight requests when the connection closes.
+  *   - fails all in-flight and later requests once the connection closes.
+  *
+  * The client's handlers never hold up or end the receive loop: server-initiated requests run
+  * concurrently, notifications are handled one at a time in arrival order beside the loop, and an
+  * error in either is reported on stderr. Progress callbacks run in the loop, so that all of a
+  * request's progress is seen before its result.
   */
 private[client] object ConnectionRunner:
 
@@ -65,11 +70,29 @@ private[client] object ConnectionRunner:
         Ref.of[F, Map[RequestId, Queue[F, Option[JsonRpcMessage]]]](Map.empty)
       )
 
-      cleanup = correlator.cancelAll(JsonRpcError(-32000, "Connection closed", None))
+      cleanup = correlator.close(JsonRpcError(-32000, "Connection closed", None))
+
+      requests <- Supervisor[F]
+      // Unbounded, so a handler that itself waits for a response cannot block the receive loop.
+      notifications <- Resource.eval(Queue.unbounded[F, JsonRpcNotification])
+      _             <- Stream
+        .fromQueueUnterminated(notifications)
+        .evalMap(n => reportErrors(s"handling ${n.method}")(dispatcher.dispatch(n).void))
+        .compile
+        .drain
+        .background
+      onRequest = (req: JsonRpcRequest) =>
+        requests
+          .supervise(
+            reportErrors(s"answering ${req.method}")(
+              dispatcher.dispatch(req).flatMap(_.traverse_(channel.send))
+            )
+          )
+          .void
 
       // Drain the channel for the lifetime of the connection.
       _ <- channel.incoming
-        .evalMap(route(_, channel, correlator, dispatcher, progressHandlers, listeners))
+        .evalMap(route(_, correlator, onRequest, notifications.offer, progressHandlers, listeners))
         .compile
         .drain
         .guarantee(cleanup)
@@ -116,9 +139,9 @@ private[client] object ConnectionRunner:
 
   private def route[F[_]: Async](
       message: JsonRpcMessage,
-      channel: McpChannel[F],
       correlator: RequestCorrelator[F],
-      dispatcher: ClientDispatcher[F],
+      onRequest: JsonRpcRequest => F[Unit],
+      onNotification: JsonRpcNotification => F[Unit],
       progressHandlers: Ref[F, Map[RequestId, ProgressParams => F[Unit]]],
       listeners: Listeners[F]
   ): F[Unit] =
@@ -138,7 +161,9 @@ private[client] object ConnectionRunner:
 
       case JsonRpcNotification(McpMethod.Progress, params) =>
         params.flatMap(_.as[ProgressParams].toOption).traverse_ { p =>
-          progressHandlers.get.flatMap(_.get(p.progressToken).traverse_(_(p)))
+          progressHandlers.get.flatMap(
+            _.get(p.progressToken).traverse_(cb => reportErrors("handling progress")(cb(p)))
+          )
         }
 
       case notif: JsonRpcNotification =>
@@ -150,11 +175,16 @@ private[client] object ConnectionRunner:
         }
         val toClient =
           if notif.method == McpMethod.SubscriptionsAcknowledged then Async[F].unit
-          else dispatcher.dispatch(notif).void
+          else onNotification(notif)
         toListener *> toClient
 
-      case req: JsonRpcRequest =>
-        dispatcher.dispatch(req).flatMap(_.traverse_(channel.send))
+      case req: JsonRpcRequest => onRequest(req)
+
+  /** Run client code whose failure must not end the connection. */
+  private def reportErrors[F[_]](doing: String)(fa: F[Unit])(using F: Async[F]): F[Unit] =
+    fa.handleErrorWith { err =>
+      F.delay(System.err.println(s"[MCP Client] error while $doing: ${McpError.describe(err)}"))
+    }
 
   /** Open the connection in the era `preference` asks for. */
   private def open[F[_]: Async](

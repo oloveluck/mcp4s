@@ -16,7 +16,7 @@
 
 package mcp4s.server
 
-import cats.effect.{Fiber, Ref, Temporal}
+import cats.effect.{Deferred, Fiber, Ref, Temporal}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import io.circe.*
@@ -76,8 +76,10 @@ object Dispatcher:
     val default: TaskConfig = TaskConfig()
 
   final case class Config(
-      /** Accept `initialize` on an already-initialized dispatcher (stateless HTTP, where one
-        * dispatcher serves every client) instead of answering `AlreadyInitialized`.
+      /** One dispatcher serves every client (HTTP without sessions). `initialize` is accepted again
+        * instead of answered with `AlreadyInitialized`, and what one client could use to affect or
+        * observe another is off: `logging/setLevel` changes nothing, and resource subscriptions and
+        * `tasks/list` are neither offered nor served.
         */
       allowReinitialize: Boolean = false,
       tasks: TaskConfig = TaskConfig.default
@@ -95,19 +97,22 @@ object Dispatcher:
     create(server, None, config)
 
   /** A dispatcher whose tool calls receive a [[ToolContext]] built by `contextFactory` from the
-    * request id and the client's `_meta.progressToken`, if any.
+    * request id and the client's `_meta.progressToken`, if any. `newTaskId` draws the ids of tasks;
+    * whoever knows a task's id can read its result, so transports pass a random source.
     */
   def withContext[F[_]: Temporal](
       server: Server[F],
       contextFactory: (RequestId, Option[RequestId]) => F[ToolContext[F]],
-      config: Config = Config.default
+      config: Config = Config.default,
+      newTaskId: Option[F[String]] = None
   )(using Tracer[F]): F[Dispatcher[F]] =
-    create(server, Some(contextFactory), config)
+    create(server, Some(contextFactory), config, newTaskId)
 
   private def create[F[_]: Temporal](
       server: Server[F],
       contextFactory: Option[(RequestId, Option[RequestId]) => F[ToolContext[F]]],
-      config: Config
+      config: Config,
+      newTaskId: Option[F[String]] = None
   )(using tracer: Tracer[F]): F[Dispatcher[F]] =
     for
       stateRef     <- Ref.of[F, State](State.Uninitialized)
@@ -116,7 +121,7 @@ object Dispatcher:
       logLevelRef  <- Ref.of[F, Option[LogLevel]](None)
       subsRef      <- Ref.of[F, Set[String]](Set.empty)
       supportRef   <- Ref.of[F, Option[(List[Tool], Map[String, TaskSupport])]](None)
-      tasks        <- TaskRegistry[F](config.tasks)
+      tasks        <- TaskRegistry[F](config.tasks, newTaskId)
     yield new Impl(
       server,
       config,
@@ -197,8 +202,14 @@ object Dispatcher:
     private def runCancellable(req: JsonRpcRequest): F[JsonRpcMessage] =
       F.uncancelable: poll =>
         for
-          fiber   <- F.start(handleMethod(req.id, req.method, req.params.getOrElse(Json.obj())))
+          // The handler waits until it is registered, or a cancellation could miss it.
+          registered <- Deferred[F, Unit]
+          fiber      <- F.start(
+            registered.get *>
+              handleMethod(req.id, req.method, req.params.getOrElse(Json.obj()))
+          )
           _       <- inFlightRequests.update(_ + (req.id -> fiber))
+          _       <- registered.complete(())
           outcome <- poll(fiber.join)
             .onCancel(fiber.cancel)
             .guarantee(inFlightRequests.update(_ - req.id))
@@ -282,12 +293,12 @@ object Dispatcher:
           requireInitialized *> handleResourcesRead(params)
 
         case McpMethod.ResourcesSubscribe =>
-          requireInitialized *> uriParam(params).flatMap(uri =>
+          requireInitialized *> requireOwnSession(method) *> uriParam(params).flatMap(uri =>
             subscriptionsRef.update(_ + uri).as(Json.obj())
           )
 
         case McpMethod.ResourcesUnsubscribe =>
-          requireInitialized *> uriParam(params).flatMap(uri =>
+          requireInitialized *> requireOwnSession(method) *> uriParam(params).flatMap(uri =>
             subscriptionsRef.update(_ - uri).as(Json.obj())
           )
 
@@ -302,7 +313,7 @@ object Dispatcher:
           requireInitialized *> params.hcursor
             .get[LogLevel]("level")
             .orInvalidParams
-            .flatMap(level => logLevelRef.set(Some(level)))
+            .flatMap(level => F.unlessA(shared)(logLevelRef.set(Some(level))))
             .as(Json.obj())
 
         case McpMethod.CompletionComplete =>
@@ -324,7 +335,7 @@ object Dispatcher:
             .map(_.asJson)
 
         case McpMethod.TasksList =>
-          requireInitialized *> requireTasks *>
+          requireInitialized *> requireTasks *> requireOwnSession(method) *>
             tasks.list(params.hcursor.get[String]("cursor").toOption).map(_.asJson)
 
         case other =>
@@ -351,7 +362,7 @@ object Dispatcher:
           val negotiated = McpVersion.negotiate(init.protocolVersion)
           val result     = InitializeResult(
             protocolVersion = negotiated,
-            capabilities = server.capabilities,
+            capabilities = offeredCapabilities,
             serverInfo = server.info,
             instructions = server.instructions
           )
@@ -365,6 +376,23 @@ object Dispatcher:
             case other =>
               (other, McpError.AlreadyInitialized.raiseError[F, Json])
           }.flatten
+
+    /** Whether several clients use this dispatcher. */
+    private def shared: Boolean = config.allowReinitialize
+
+    private def requireOwnSession(method: String): F[Unit] =
+      F.raiseWhen(shared)(McpError.MethodNotSupported(s"$method (needs a session)"))
+
+    private def offeredCapabilities: ServerCapabilities =
+      val all = server.capabilities
+      if !shared then all
+      else
+        all.copy(
+          tools = all.tools.map(_.copy(listChanged = None)),
+          resources = all.resources.map(_.copy(subscribe = None, listChanged = None)),
+          prompts = all.prompts.map(_.copy(listChanged = None)),
+          tasks = all.tasks.map(_.copy(list = None))
+        )
 
     private def requireInitialized: F[Unit] =
       stateRef.get.flatMap:

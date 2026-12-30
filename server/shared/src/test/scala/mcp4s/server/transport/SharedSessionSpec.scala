@@ -19,9 +19,10 @@ package mcp4s.server.transport
 import cats.effect.{Deferred, IO, Resource as CatsResource}
 import io.circe.Json
 import io.circe.syntax.*
-import mcp4s.protocol.*
+import mcp4s.protocol.{Tool as ToolInfo, *}
 import mcp4s.protocol.Codecs.given
 import mcp4s.server.*
+import mcp4s.server.dsl.{Resource, *}
 import munit.CatsEffectSuite
 import org.http4s.*
 import org.http4s.circe.*
@@ -42,7 +43,7 @@ class SharedSessionSpec extends CatsEffectSuite:
   private def server(started: Map[String, Deferred[IO, Unit]], release: IO[Unit]): Server[IO] =
     Server.fromTools[IO](
       ServerInfo("shared", "1.0.0"),
-      Tools.singleWithContext[IO](Tool("wait", None, JsonSchema.obj(Map.empty, Nil))) {
+      Tools.singleWithContext[IO](ToolInfo("wait", None, JsonSchema.obj(Map.empty, Nil))) {
         (args, ctx) =>
           val who = args.hcursor.get[String]("who").getOrElse("")
           started(who).complete(()) *> release *>
@@ -67,6 +68,9 @@ class SharedSessionSpec extends CatsEffectSuite:
       McpMethod.ToolsCall,
       Some(Json.obj("name" -> "wait".asJson, "arguments" -> Json.obj("who" -> who.asJson)))
     )
+
+  private def request(method: String, params: Json): JsonRpcRequest =
+    JsonRpcRequest(RequestId.NumberId(2), method, Some(params))
 
   private val initialize: JsonRpcRequest =
     JsonRpcRequest(
@@ -136,4 +140,80 @@ class SharedSessionSpec extends CatsEffectSuite:
         yield assert(forAda.contains("result for ada"), forAda)
       }
       .timeout(20.seconds)
+  }
+
+  test("a client cannot silence another client's logs") {
+    fixture
+      .use { (app, started, release) =>
+        for
+          _    <- post(app, request("logging/setLevel", Json.obj("level" -> "emergency".asJson)))
+          ada  <- post(app, call("ada")).start
+          _    <- started("ada")
+          _    <- release
+          body <- ada.joinWithNever
+        yield assert(body.contains("log for ada"), body)
+      }
+      .timeout(20.seconds)
+  }
+
+  test("what needs a session of one's own is neither offered nor served") {
+    val watched = McpServer[IO](ServerInfo("watched", "1.0.0"))
+      .withResources(
+        Resource.subscribable[IO]("file:///a", "A", fs2.Stream.never[IO])(uri =>
+          IO.pure(text(uri, "a"))
+        )
+      )
+      .withTools(
+        Tool("slow").withTaskSupport(TaskSupport.Optional).handle[IO](_ => IO.pure(ok("done")))
+      )
+      .toServer
+    def isUnsupported(body: String): Boolean =
+      body.contains(JsonRpcErrorCode.MethodNotFound.toString)
+    HttpTransport
+      .routes[IO](watched, HttpConfig(enableSessions = false))
+      .use { routes =>
+        val app = routes.orNotFound
+        for
+          init      <- post(app, initialize, sse = false)
+          subscribe <- post(app, request("resources/subscribe", Json.obj("uri" -> "a".asJson)))
+          tasks     <- post(app, request("tasks/list", Json.obj()))
+          get       <- app.run(
+            Request[IO](Method.GET, uri"http://localhost/mcp")
+              .putHeaders(Header.Raw(CIString("Accept"), "text/event-stream"))
+          )
+          offered = io.circe.parser
+            .parse(init)
+            .flatMap(_.hcursor.downField("result").get[ServerCapabilities]("capabilities"))
+            .fold(throw _, identity)
+        yield
+          assertEquals(offered.resources.map(_.subscribe), Some(None))
+          assertEquals(offered.tasks.map(_.list), Some(None))
+          assertEquals(offered.tasks.map(_.supportsToolCalls), Some(true))
+          assert(isUnsupported(subscribe), subscribe)
+          assert(isUnsupported(tasks), tasks)
+          assertEquals(get.status, Status.MethodNotAllowed)
+      }
+  }
+
+  test("task ids cannot be guessed") {
+    val slow = McpServer[IO](ServerInfo("slow", "1.0.0"))
+      .withTools(
+        Tool("slow").withTaskSupport(TaskSupport.Optional).handle[IO](_ => IO.pure(ok("done")))
+      )
+      .toServer
+    HttpTransport.routes[IO](slow, HttpConfig(enableSessions = false)).use { routes =>
+      val app  = routes.orNotFound
+      val call = request(
+        McpMethod.ToolsCall,
+        Json.obj("name" -> "slow".asJson, "task" -> Json.obj("ttl" -> 60000.asJson))
+      )
+      for
+        _    <- post(app, initialize)
+        body <- post(app, call, sse = false)
+        id = io.circe.parser
+          .parse(body)
+          .flatMap(_.hcursor.downField("result").downField("task").get[String]("taskId"))
+          .fold(throw _, identity)
+      yield assert(java.util.UUID.fromString(id).version == 4, id)
+    }
   }
