@@ -76,12 +76,19 @@ final class RequestCorrelator[F[_]] private (
     *
     * Raises [[mcp4s.protocol.McpError]] if the response is an error, or if no response arrives
     * within `timeout`.
+    *
+    * @param onTimeout
+    *   run before a timeout is raised, to tell the peer that nobody waits for the response any more
     */
-  def request(id: RequestId, timeout: FiniteDuration)(send: F[Unit]): F[Json] =
+  def request(id: RequestId, timeout: FiniteDuration, onTimeout: F[Unit] = F.unit)(
+      send: F[Unit]
+  ): F[Json] =
     register(id).bracket { deferred =>
       F.race(F.sleep(timeout), send *> deferred.get)
         .flatMap:
-          case Left(_) => F.raiseError(McpError.InternalError(s"Request timed out after $timeout"))
+          case Left(_) =>
+            onTimeout *>
+              F.raiseError(McpError.InternalError(s"Request timed out after $timeout"))
           case Right(Right(json)) => F.pure(json)
           case Right(Left(err))   => F.raiseError(McpError.fromJsonRpcError(err, id))
     }(_ => remove(id))

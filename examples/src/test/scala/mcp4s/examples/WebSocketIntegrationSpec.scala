@@ -16,7 +16,7 @@
 
 package mcp4s.examples
 
-import cats.effect.{IO, Ref, Resource}
+import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import com.comcast.ip4s.port
 import scala.concurrent.duration.*
@@ -406,6 +406,42 @@ class WebSocketIntegrationSpec extends CatsEffectSuite:
         assertEquals(opaque, Status.Forbidden)
         assertNotEquals(local, Status.Forbidden)
     }
+  }
+
+  test("a tool that gives up on the client's answer tells the client") {
+    for
+      asked   <- Deferred[IO, Unit]
+      stopped <- Deferred[IO, Unit]
+      waiting = (asked.complete(()) *> IO.never[CreateMessageResult])
+        .onCancel(stopped.complete(()).void)
+      question = CreateMessageParams(
+        List(SamplingMessage(Role.User, SamplingTextContent("?"))),
+        10
+      )
+      server = Server.fromTools[IO](
+        ServerInfo("impatient", "1.0.0"),
+        Tools.singleWithContext[IO](Tool("ask", None, JsonSchema.empty)) { (_, ctx) =>
+          IO.race(asked.get *> IO.sleep(100.millis), ctx.sampling.createMessage(question))
+            .as(ToolResult.text("gave up"))
+        }
+      )
+      client = McpClient.from[IO](
+        ClientInfo("slow", "1.0.0"),
+        sampling = Some(Samplings[IO](_ => waiting))
+      )
+      _ <- WebSocketTransport.serve[IO](server, WebSocketConfig(port = port"0")).use { s =>
+        WebSocketClientTransport
+          .connect[IO](
+            client,
+            WebSocketTransportConfig(
+              s"ws://localhost:${s.address.getPort}/ws",
+              // Only there do servers send requests of their own.
+              protocol = ProtocolPreference.Legacy
+            )
+          )
+          .use(_.callTool("ask", Json.obj()) *> stopped.get.timeout(3.seconds))
+      }
+    yield ()
   }
 
   test("a request that never upgrades leaves nothing running") {

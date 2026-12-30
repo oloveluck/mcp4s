@@ -50,7 +50,8 @@ class ConnectionRunnerSpec extends CatsEffectSuite:
   /** Answers `initialize` and `ping`; hands everything else the client sends to the test. */
   private def connect(
       client: Deferred[IO, McpConnection[IO]] => McpClient[IO],
-      failReplies: Boolean = false
+      failReplies: Boolean = false,
+      requestTimeout: FiniteDuration = 1.minute
   ): Resource[IO, (McpConnection[IO], Peer)] =
     for
       in    <- Resource.eval(Queue.unbounded[IO, Option[JsonRpcMessage]])
@@ -80,7 +81,7 @@ class ConnectionRunnerSpec extends CatsEffectSuite:
       connection <- ConnectionRunner.run[IO](
         client(ready),
         transport,
-        Timeouts(request = 1.minute),
+        Timeouts(request = requestTimeout),
         Tracer.noop[IO],
         ProtocolPreference.Legacy
       )
@@ -165,6 +166,41 @@ class ConnectionRunnerSpec extends CatsEffectSuite:
         ) *> seen.get.iterateUntil(_.sizeIs == 3).timeout(3.seconds).map(assertEquals(_, names))
       }
     }
+  }
+
+  test("a request that times out is cancelled on the server") {
+    connect(_ => McpClient.from[IO](info), requestTimeout = 100.millis).use { (conn, peer) =>
+      for
+        failed    <- conn.callTool("t", Json.obj()).attempt
+        call      <- peer.next
+        cancelled <- peer.next.timeout(3.seconds)
+      yield
+        assert(failed.isLeft, failed)
+        (call, cancelled) match
+          case (JsonRpcRequest(id, _, _), JsonRpcNotification(method, Some(params))) =>
+            assertEquals(method, McpMethod.Cancelled)
+            assertEquals(params.as[CancelledParams].map(_.requestId), Right(id))
+          case other => fail(s"unexpected messages: $other")
+    }
+  }
+
+  test("a request the server cancels stops its handler and is not answered") {
+    for
+      started <- Deferred[IO, Unit]
+      stopped <- Deferred[IO, Unit]
+      waiting = (started.complete(()) *> IO.never[Unit]).onCancel(stopped.complete(()).void)
+      cancel  = JsonRpcNotification(
+        McpMethod.Cancelled,
+        Some(CancelledParams(sampling.id).asJson)
+      )
+      _ <- connect(_ => sampler(waiting)).use { (_, peer) =>
+        for
+          _        <- peer.push(sampling) *> started.get.timeout(3.seconds)
+          _        <- peer.push(cancel) *> stopped.get.timeout(3.seconds)
+          answered <- peer.next.timeout(200.millis).attempt
+        yield assert(answered.isLeft, answered)
+      }
+    yield ()
   }
 
   test("a request on a connection the server closed fails at once") {
