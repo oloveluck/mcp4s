@@ -107,6 +107,35 @@ class ConnectionRunnerSpec extends CatsEffectSuite:
     McpClient
       .from[IO](info, sampling = Some(Samplings[IO](_ => answer.as(mcp.message("hi", "model")))))
 
+  /** Answer each `tools/list` with the page that `pages` holds for its cursor. */
+  private def servePages(peer: Peer)(pages: Map[Option[String], Option[String]]): IO[Nothing] =
+    peer.next.flatMap {
+      case JsonRpcRequest(id, McpMethod.ToolsList, params) =>
+        val cursor = params.flatMap(_.hcursor.get[String]("cursor").toOption)
+        val tool   = Tool(s"tool-${cursor.getOrElse("first")}", None, JsonSchema.empty)
+        val page   = Json.obj("tools" -> List(tool).asJson, "nextCursor" -> pages(cursor).asJson)
+        peer.push(JsonRpcResponse(id, page.dropNullValues))
+      case _ => IO.unit
+    }.foreverM
+
+  test("listAllTools follows the cursors in order") {
+    connect(_ => McpClient.from[IO](info)).use { (connection, peer) =>
+      servePages(peer)(Map(None -> Some("a"), Some("a") -> Some("b"), Some("b") -> None)).background
+        .surround(connection.listAllTools)
+        .map(tools => assertEquals(tools.map(_.name), List("tool-first", "tool-a", "tool-b")))
+    }
+  }
+
+  test("listAllTools fails when the server sends a cursor again, instead of never ending") {
+    connect(_ => McpClient.from[IO](info)).use { (connection, peer) =>
+      servePages(peer)(
+        Map(None -> Some("a"), Some("a") -> Some("b"), Some("b") -> Some("a"))
+      ).background
+        .surround(connection.listAllTools.timeout(5.seconds))
+        .intercept[McpError.InternalError]
+    }
+  }
+
   test("a notification handler that fails does not end the connection") {
     connect(_ => notified(_ => IO.raiseError(new RuntimeException("boom")))).use { (conn, peer) =>
       peer.push(toolsChanged) *> conn.ping.timeout(3.seconds)
