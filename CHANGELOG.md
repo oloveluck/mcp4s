@@ -29,6 +29,9 @@
 - Client requests on a closed connection fail at once instead of after the timeout.
 - With `HttpConfig.enableSessions = false`, a client could silence another client's log messages,
   receive messages meant for it on the GET stream, and list or guess its tasks.
+- A cancellation that arrived just as a handler started was lost, and the handler ran on (a
+  regression in 0.5.0). On stdio and WebSocket, some answered 2026-07-28 requests were also kept in
+  memory until the connection closed.
 - An HTTP session no longer expires while its client has a stream open.
 - A 2026-07-28 HTTP request that is cancelled before its response starts stops its handler.
 - A WebSocket request that never completes the upgrade no longer leaves a session running.
