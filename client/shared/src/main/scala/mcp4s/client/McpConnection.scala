@@ -471,14 +471,21 @@ object McpConnection:
         case Some(c) => Json.obj("cursor" -> Json.fromString(c))
         case None    => Json.obj()
 
+    /** Every page in turn. A server that sends a cursor it has sent before would keep us going
+      * round forever.
+      */
     private def paginate[A](fetch: Option[String] => F[(List[A], Option[String])]): F[List[A]] =
-      def loop(cursor: Option[String], acc: List[A]): F[List[A]] =
+      def loop(cursor: Option[String], seen: Set[String], pages: List[List[A]]): F[List[A]] =
         fetch(cursor).flatMap: (items, nextCursor) =>
-          val combined = acc ++ items
+          val all = items :: pages
           nextCursor match
-            case Some(c) => loop(Some(c), combined)
-            case None    => Concurrent[F].pure(combined)
-      loop(None, Nil)
+            case Some(c) if seen(c) =>
+              Concurrent[F].raiseError(
+                McpError.InternalError(s"The server's pages never end: it sent cursor '$c' twice")
+              )
+            case Some(c) => loop(nextCursor, seen + c, all)
+            case None    => Concurrent[F].pure(all.reverse.flatten)
+      loop(None, Set.empty, Nil)
 
     def listTools(cursor: Option[String] = None): F[(List[Tool], Option[String])] =
       request(
