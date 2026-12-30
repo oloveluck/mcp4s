@@ -17,7 +17,7 @@
 package mcp4s.server.transport
 
 import cats.data.EitherT
-import cats.effect.{Async, Deferred, Resource as CatsResource}
+import cats.effect.{Async, Deferred, Ref, Resource as CatsResource}
 import cats.effect.std.Queue
 import cats.effect.syntax.spawn.*
 import cats.syntax.all.*
@@ -186,7 +186,8 @@ object HttpTransport:
     for
       s         <- sessions
       stateless <- StatelessHandler[F](server, config.stateless)
-    yield new Routes[F](s, stateless, server, config, summon[Tracer[F]]).routes
+      requests  <- CatsResource.eval(Ref.of[F, Long](0L))
+    yield new Routes[F](s, stateless, server, config, requests, summon[Tracer[F]]).routes
 
   /** Start an HTTP server for the given MCP server.
     *
@@ -239,6 +240,7 @@ object HttpTransport:
       stateless: StatelessHandler[F],
       server: Server[F],
       config: HttpConfig,
+      requestCounter: Ref[F, Long],
       tracer: Tracer[F]
   )(using F: Async[F]):
     private val dsl = new Http4sDsl[F] {}
@@ -349,19 +351,45 @@ object HttpTransport:
       message match
         case request: JsonRpcRequest if acceptsSSE(req) =>
           span.addAttribute(Attribute("http.status_code", 200L)) *>
-            streamingResponse(session, request)
+            uniquelyIdentified(request).flatMap(streamingResponse(session, request, _))
         case request: JsonRpcRequest =>
-          session.handle(request).flatMap {
-            case Some(response) =>
+          uniquelyIdentified(request).flatMap(session.handle).flatMap {
+            case Some(reply) =>
+              val response = withId(reply, request.id)
               span.addAttribute(Attribute("http.status_code", 200L)) *>
                 Ok(response.asJson, `Content-Type`(MediaType.application.json))
             case None =>
               span.addAttribute(Attribute("http.status_code", 202L)) *> Accepted()
           }
+        case n: JsonRpcNotification if !sessions.stateful && n.method == McpMethod.Cancelled =>
+          // Nothing says which client's request this id belongs to. Disconnecting still cancels.
+          span.addAttribute(Attribute("http.status_code", 202L)) *> Accepted()
         case other =>
           // Notifications and client responses carry no reply: 202 Accepted, no body.
           session.handle(other) *>
             span.addAttribute(Attribute("http.status_code", 202L)) *> Accepted()
+
+    /** Clients number their requests independently, so in a session they all share, two requests
+      * may carry the same id at once. There each request runs under an id of its own; the client's
+      * id goes back on the reply, and stays the progress token when the client named none.
+      */
+    private def uniquelyIdentified(request: JsonRpcRequest): F[JsonRpcRequest] =
+      if sessions.stateful then F.pure(request)
+      else
+        requestCounter.updateAndGet(_ + 1).map { n =>
+          val token  = Json.obj("_meta" -> Json.obj("progressToken" -> request.id.asJson))
+          val params =
+            if request.method == McpMethod.ToolsCall then
+              request.params.map(token.deepMerge(_)).orElse(Some(token))
+            else request.params
+          request.copy(id = RequestId.StringId(s"shared-$n"), params = params)
+        }
+
+    private def withId(reply: JsonRpcMessage, id: RequestId): JsonRpcMessage =
+      reply match
+        case r: JsonRpcResponse      => r.copy(id = id)
+        case e: JsonRpcErrorResponse => e.copy(id = id)
+        case other                   => other
 
     /** Answer a request with an SSE stream: a priming event, then every message the handler emits
       * for this request, then the response, after which the stream ends. Dispatch runs in a fiber
@@ -369,16 +397,17 @@ object HttpTransport:
       */
     private def streamingResponse(
         session: HttpSession[F],
-        request: JsonRpcRequest
+        request: JsonRpcRequest,
+        identified: JsonRpcRequest
     ): F[Response[F]] =
       val body: Stream[F, ServerSentEvent] =
-        Stream.resource(session.requestStream(request.id)).flatMap { stream =>
+        Stream.resource(session.requestStream(identified.id)).flatMap { stream =>
           val run =
             session
-              .handle(request)
+              .handle(identified)
               .attempt
               .flatMap {
-                case Right(Some(response)) => stream.send(response)
+                case Right(Some(response)) => stream.send(withId(response, request.id))
                 case Right(None)           => F.unit
                 case Left(err)             =>
                   stream.send(
