@@ -195,16 +195,14 @@ lazy val testkit = crossProject(JVMPlatform, JSPlatform, NativePlatform)
     Test / parallelExecution := false
   )
 
-// Examples are JVM-only: they run the ember server and provide a concrete
-// OpenTelemetry backend (otel4s-oteljava).
+// Examples are JVM-only: they run the ember server.
 lazy val examples = project
   .in(file("examples"))
   .enablePlugins(NoPublishPlugin)
   .dependsOn(server.jvm, client.jvm, testkit.jvm)
   .settings(commonSettings)
   .settings(
-    name                                   := "mcp4s-examples",
-    libraryDependencies += "org.typelevel" %% "otel4s-oteljava" % Otel4s,
+    name := "mcp4s-examples",
     // Integration tests bind ember servers to ports; run them sequentially.
     Test / parallelExecution := false,
     // Every ```scala fence in docs/content compiles as part of Test/compile, so

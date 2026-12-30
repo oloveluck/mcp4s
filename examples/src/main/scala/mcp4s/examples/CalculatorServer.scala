@@ -61,7 +61,7 @@ case class CalculateArgs(
 
 /** Example MCP server that provides calculator tools.
   *
-  * Run with: mill examples.runMain mcp4s.examples.CalculatorServer Test with: curl -X POST
+  * Run with: `sbt "examples/runMain mcp4s.examples.CalculatorServer"` Test with: curl -X POST
   * http://localhost:3000/mcp \ -H "Content-Type: application/json" \ -H "Accept: application/json,
   * text/event-stream" \ -d
   * '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}'

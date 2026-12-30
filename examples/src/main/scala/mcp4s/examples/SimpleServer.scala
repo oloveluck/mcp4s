@@ -30,7 +30,7 @@ case class Add(
 
 /** Simple MCP server without auth for conformance testing.
   *
-  * Run with: mill examples.runMain mcp4s.examples.SimpleServer
+  * Run with: `sbt "examples/runMain mcp4s.examples.SimpleServer"`
   */
 object SimpleServer extends IOApp.Simple:
 
