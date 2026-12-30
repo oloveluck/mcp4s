@@ -309,9 +309,18 @@ final private class ComposedServer[F[_]: Concurrent](
 
   private def mergeCapabilities(l: ServerCapabilities, r: ServerCapabilities): ServerCapabilities =
     ServerCapabilities(
-      tools = l.tools.orElse(r.tools),
-      resources = l.resources.orElse(r.resources),
-      prompts = l.prompts.orElse(r.prompts),
+      tools = merge(l.tools, r.tools)((a, b) =>
+        ToolsCapability(listChanged = either(a.listChanged, b.listChanged))
+      ),
+      resources = merge(l.resources, r.resources)((a, b) =>
+        ResourcesCapability(
+          subscribe = either(a.subscribe, b.subscribe),
+          listChanged = either(a.listChanged, b.listChanged)
+        )
+      ),
+      prompts = merge(l.prompts, r.prompts)((a, b) =>
+        PromptsCapability(listChanged = either(a.listChanged, b.listChanged))
+      ),
       logging = l.logging.orElse(r.logging),
       completions = l.completions.orElse(r.completions),
       tasks = l.tasks.orElse(r.tasks),
@@ -320,6 +329,13 @@ final private class ComposedServer[F[_]: Concurrent](
         case (Some(le), Some(re)) => Some(re ++ le)
         case (le, re)             => le.orElse(re)
     )
+
+  private def merge[A](l: Option[A], r: Option[A])(both: (A, A) => A): Option[A] =
+    (l, r).mapN(both).orElse(l).orElse(r)
+
+  /** A feature is there if either server has it. */
+  private def either(l: Option[Boolean], r: Option[Boolean]): Option[Boolean] =
+    merge(l, r)(_ || _)
 
   private def mergeExperimental(l: Option[Json], r: Option[Json]): Option[Json] =
     (l, r) match
