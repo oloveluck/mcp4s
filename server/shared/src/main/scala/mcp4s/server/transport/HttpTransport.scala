@@ -46,7 +46,9 @@ import scala.concurrent.duration.*
   *
   * @param enableSessions
   *   issue an `Mcp-Session-Id` per client and keep per-client protocol state. When false the
-  *   transport is stateless: one dispatcher serves every client and no session header is used.
+  *   transport is stateless: one dispatcher serves every client and no session header is used. What
+  *   needs a session of the client's own is then not offered: resource subscriptions, change
+  *   notifications, the GET stream, `tasks/list`, and an effect of `logging/setLevel`.
   * @param allowedOrigins
   *   `Origin` values accepted in addition to the localhost origins that are always accepted on a
   *   localhost binding. Requests with any other `Origin` are refused with 403.
@@ -577,7 +579,9 @@ object HttpTransport:
     // === GET (standalone stream) ===
 
     private def handleGet(req: Request[F]): F[Response[F]] =
-      if !acceptsSSE(req) then
+      // The one stream of a shared session would carry every client's messages to whoever opened it.
+      if !sessions.stateful then MethodNotAllowed(Allow(Method.POST))
+      else if !acceptsSSE(req) then
         NotAcceptable(
           errorBody(
             RequestId.NullId,
@@ -604,7 +608,7 @@ object HttpTransport:
     // === DELETE (session termination) ===
 
     private def handleDelete(req: Request[F]): F[Response[F]] =
-      if !sessions.stateful then MethodNotAllowed(Allow(Method.POST, Method.GET))
+      if !sessions.stateful then MethodNotAllowed(Allow(Method.POST))
       else withSession(req)(session => sessions.remove(session.id) *> Ok())
 
     // === Helpers ===
