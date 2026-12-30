@@ -38,6 +38,12 @@ val config = HttpConfig(allowedHosts = Set("mcp.example.com"))
 The request is larger than `HttpConfig.maxRequestSize`, 4 MB by default. Raise it if your tools take
 large files as arguments, and count on Base64 making them a third larger.
 
+## The server answers `503`
+
+The server has as many sessions as `SessionConfig.maxSessions` allows, 1,000 by default. A session
+that is not ended by its client counts until it has been idle for `SessionConfig.timeout`, 30
+minutes by default. Raise the first or lower the second.
+
 ## A stdio server does not connect
 
 - **Something else is written to stdout.** Stdout carries the protocol, so one `println` breaks
