@@ -57,7 +57,8 @@ compile error, not a surprise at runtime.
 
 - **Tool input:** `Tool.from[ForecastArgs]` or `Tool("forecast").input[ForecastArgs]`. The
   schema is advertised as `inputSchema`, and the handler receives a decoded `ForecastArgs`. A
-  malformed call fails with `InvalidToolArguments` before your code runs.
+  malformed call never reaches your code: it gets an `isError` result that names the argument and
+  the problem, so that the model can correct it.
 - **Tool output:** `.output[B]` advertises `outputSchema` and encodes the handler's `B` as
   `structuredContent`. Primitive outputs are wrapped as `{"result": …}`, because the spec
   requires an object. The typed client decodes the value back.
