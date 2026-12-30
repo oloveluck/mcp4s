@@ -59,7 +59,8 @@ import scala.util.control.NoStackTrace
   *   other `Host` headers are refused with 403. `*` accepts any; use it only where a proxy or
   *   authentication keeps web pages out.
   * @param keepAliveInterval
-  *   how often an SSE comment is written to idle streams so intermediaries keep them open
+  *   how often an SSE comment is written to idle streams so that clients and proxies keep them
+  *   open. A 2026-07-28 request that takes longer than this is answered with such a stream.
   * @param maxRequestSize
   *   the most bytes a request's body may have. Larger ones are refused with 413 before they fill
   *   the memory. Raise it for tools that take large files inline.
@@ -494,9 +495,10 @@ object HttpTransport:
       }
 
     /** Run a modern request. Its response is a single JSON object unless the handler emits a
-      * notification (progress, log) before finishing: then it becomes an SSE stream carrying the
-      * notifications and the response. The handler runs in a fiber that a client disconnect
-      * cancels.
+      * notification (progress, log) or takes longer than `keepAliveInterval` before finishing: then
+      * it becomes an SSE stream carrying the notifications and the response, because clients and
+      * proxies give up on a response that does not start. The handler runs in a fiber that a client
+      * disconnect cancels.
       */
     private def runModern(req: Request[F], request: JsonRpcRequest, span: Span[F]): F[Response[F]] =
       val sse = acceptsSSE(req)
@@ -514,10 +516,15 @@ object HttpTransport:
               queue.offer(Some(msg)) *> queue.offer(None)
             case StatelessHandler.Outcome.Listen(_, _) => F.unit
           }
+        // A listen stream starts at once, so only its own outcome may start it.
+        begun =
+          if sse && request.method != McpMethod.SubscriptionsListen then
+            F.race(streaming.get, F.sleep(config.keepAliveInterval) *> streaming.complete(())).void
+          else streaming.get
         // Until there is a response whose end can stop the handler, cancelling the request does.
         (fiber, raced) <- F.uncancelable { poll =>
           handler.start.flatMap { fiber =>
-            F.onCancel(poll(F.race(streaming.get, outcome.get)), fiber.cancel).tupleLeft(fiber)
+            F.onCancel(poll(F.race(begun, outcome.get)), fiber.cancel).tupleLeft(fiber)
           }
         }
         // Both can finish together: once any notification is queued, the reply must follow it on
@@ -531,14 +538,14 @@ object HttpTransport:
           case Right(StatelessHandler.Outcome.Listen(_, notifications)) =>
             span.addAttribute(Attribute("http.status_code", 200L)) *>
               Ok(
-                untilClosed(sseOf(notifications, keepAlive = true)).onFinalize(fiber.cancel),
+                untilClosed(sseOf(notifications)).onFinalize(fiber.cancel),
                 `Content-Type`(SseMediaType),
                 Header.Raw(CIString("X-Accel-Buffering"), "no")
               )
           case Left(_) =>
             span.addAttribute(Attribute("http.status_code", 200L)) *>
               Ok(
-                sseOf(Stream.fromQueueNoneTerminated(queue), keepAlive = false)
+                (Stream.emit(keepAliveComment) ++ sseOf(Stream.fromQueueNoneTerminated(queue)))
                   .onFinalize(fiber.cancel),
                 `Content-Type`(SseMediaType),
                 Header.Raw(CIString("X-Accel-Buffering"), "no")
@@ -564,18 +571,15 @@ object HttpTransport:
     private def untilClosed[A](stream: Stream[F, A]): Stream[F, A] =
       stream.interruptWhen(closed.attempt)
 
-    private def sseOf(
-        messages: Stream[F, JsonRpcMessage],
-        keepAlive: Boolean
-    ): Stream[F, ServerSentEvent] =
-      val events = messages.map(m =>
-        ServerSentEvent(data = Some(m.asJson.noSpaces), eventType = Some("message"))
-      )
-      if keepAlive then
-        events.mergeHaltL(
-          Stream.awakeEvery[F](config.keepAliveInterval).as(ServerSentEvent(comment = Some("")))
-        )
-      else events
+    private val keepAliveComment: ServerSentEvent = ServerSentEvent(comment = Some("keep-alive"))
+
+    private val keepAlive: Stream[F, ServerSentEvent] =
+      Stream.awakeEvery[F](config.keepAliveInterval).as(keepAliveComment)
+
+    private def sseOf(messages: Stream[F, JsonRpcMessage]): Stream[F, ServerSentEvent] =
+      messages
+        .map(m => ServerSentEvent(data = Some(m.asJson.noSpaces), eventType = Some("message")))
+        .mergeHaltL(keepAlive)
 
     /** Check the request metadata headers against the body (SEP-2243). */
     private def validateHeaders(req: Request[F], request: JsonRpcRequest): F[Option[McpError]] =
@@ -704,9 +708,6 @@ object HttpTransport:
             id = Some(eventId(i + 1))
           )
         }
-      val keepAlive = Stream
-        .awakeEvery[F](config.keepAliveInterval)
-        .as(ServerSentEvent(comment = Some("keep-alive")))
       Stream.emit(priming) ++ messages.mergeHaltL(keepAlive)
 
     private def sessionId(req: Request[F]): Option[SessionId] =
