@@ -302,6 +302,18 @@ class DispatcherFeaturesSpec extends CatsEffectSuite:
       assertEquals(code, JsonRpcErrorCode.MethodNotFound)
   }
 
+  test("waiting for a task that outlives its ttl fails instead of hanging") {
+    for
+      stopped <- Deferred[IO, Unit]
+      tasks   <- TaskRegistry[IO](Dispatcher.TaskConfig.default)
+      task    <- tasks.create(ttl = Some(50L))(
+        IO.never[TaskRegistry.Settled].onCancel(stopped.complete(()).void)
+      )
+      waited <- tasks.result(task.taskId).attempt.timeout(5.seconds)
+      _      <- stopped.get.timeout(5.seconds)
+    yield assert(waited.isLeft, waited)
+  }
+
   test("close cancels running tasks") {
     initialized().flatMap { (d, started) =>
       for
