@@ -33,6 +33,10 @@ matter, because JSON-RPC matches responses to requests by id. This is what makes
 running. Requests from the server to the client use the same pipe, and the client's answers are
 matched back to the waiting tool.
 
+Closing stdin ends the server. It first finishes the requests that are still running, for up to
+`StdioConfig.shutdownTimeout`, and answers them. The mcp4s client ends a server this way too, and
+terminates it only if it is still running after `StdioTransportConfig.shutdownTimeout`.
+
 `StdioTransport.runWith(server, input, output)` runs the same protocol over any byte streams.
 The transport's own tests use it to run without a subprocess.
 

@@ -173,6 +173,10 @@ lazy val client = crossProject(JVMPlatform, JSPlatform, NativePlatform)
   .jvmSettings(
     libraryDependencies += "org.http4s" %% "http4s-jdk-http-client" % JdkHttpClient
   )
+  // The stdio transport's tests start processes and use files, which are Node modules.
+  .jsSettings(
+    Test / scalaJSLinkerConfig ~= (_.withModuleKind(ModuleKind.CommonJSModule))
+  )
 
 // Reusable, cross-platform test fixtures (configurable servers + deterministic
 // clients) for exercising mcp4s servers/clients. Published so downstream users can

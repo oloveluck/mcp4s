@@ -57,7 +57,11 @@ class StdioTransportSpec extends CatsEffectSuite:
                   case SamplingTextContent(t) => ok(t)
                   case _                      => error("unexpected")
               )
-        }
+        } |+| Tool("slow")
+          .withDescription("Takes a moment")
+          .handle[IO](_ => IO.sleep(300.millis).as(ok("slow done"))) |+| Tool("stuck")
+          .withDescription("Never ends")
+          .handle[IO](_ => IO.never)
       )
       .toServer
 
@@ -67,7 +71,7 @@ class StdioTransportSpec extends CatsEffectSuite:
     def read: IO[JsonRpcMessage]                 = stdout.take.timeout(10.seconds)
     def close: IO[Unit]                          = stdin.offer(None)
 
-  def withServer[A](f: Pipes => IO[A]): IO[A] =
+  def withServer[A](config: StdioConfig)(f: Pipes => IO[A]): IO[A] =
     for
       stdin  <- Queue.unbounded[IO, Option[String]]
       stdout <- Queue.unbounded[IO, JsonRpcMessage]
@@ -77,10 +81,12 @@ class StdioTransportSpec extends CatsEffectSuite:
         .evalMap(line => decode[JsonRpcMessage](line).liftTo[IO].flatMap(stdout.offer))
       input = Stream.fromQueueNoneTerminated(stdin).map(_ + "\n").through(fs2.text.utf8.encode)
       pipes = Pipes(stdin, stdout)
-      result <- StdioTransport.runWith[IO](server, input, output).background.use { done =>
+      result <- StdioTransport.runWith[IO](server, input, output, config).background.use { done =>
         f(pipes).guarantee(pipes.close) <* done.void.timeout(10.seconds)
       }
     yield result
+
+  def withServer[A](f: Pipes => IO[A]): IO[A] = withServer(StdioConfig.default)(f)
 
   val initialize: JsonRpcRequest = JsonRpcRequest(
     RequestId.NumberId(1),
@@ -155,5 +161,66 @@ class StdioTransportSpec extends CatsEffectSuite:
             assertEquals(e.code, JsonRpcErrorCode.ParseError)
           case other => fail(s"unexpected $other")
         assert(ok.isInstanceOf[JsonRpcResponse])
+    }
+  }
+
+  private def callTool(id: Long, name: String): JsonRpcRequest =
+    JsonRpcRequest(
+      RequestId.NumberId(id),
+      McpMethod.ToolsCall,
+      Some(Json.obj("name" -> name.asJson, "arguments" -> Json.obj()))
+    )
+
+  private def stateless(request: JsonRpcRequest): JsonRpcRequest =
+    val meta = Json.obj("_meta" -> RequestMeta(McpVersion.Latest, ClientCapabilities()).asJson)
+    request.copy(params = Some(request.params.getOrElse(Json.obj()).deepMerge(meta)))
+
+  test("tools that wait for the client do not keep its answers from being read") {
+    withServer(StdioConfig(maxConcurrentRequests = 1)) { pipes =>
+      for
+        _        <- pipes.write(initialize) *> pipes.read
+        _        <- pipes.write(callTool(2, "ask")) *> pipes.read
+        sampling <- pipes.read
+        reqId    <- sampling match
+          case JsonRpcRequest(id, McpMethod.SamplingCreateMessage, _) => IO.pure(id)
+          case other => IO.raiseError(new Exception(s"expected sampling request, got $other"))
+        answer = CreateMessageResult(Role.Assistant, SamplingTextContent("four"), "model")
+        _      <- pipes.write(JsonRpcResponse(reqId, answer.asJson))
+        result <- pipes.read
+      yield assert(result.isInstanceOf[JsonRpcResponse], s"$result")
+    }
+  }
+
+  test("running requests are still answered when stdin closes") {
+    List(callTool(2, "slow"), stateless(callTool(2, "slow"))).traverse_ { request =>
+      withServer { pipes =>
+        for
+          _      <- pipes.write(initialize) *> pipes.read
+          _      <- pipes.write(request) *> pipes.close
+          result <- pipes.read
+        yield assert(result.isInstanceOf[JsonRpcResponse], s"$result")
+      }
+    }
+  }
+
+  test("the server ends when stdin closes while a tool waits for the client") {
+    withServer { pipes =>
+      pipes.write(initialize) *> pipes.read *> pipes.write(callTool(2, "ask")) *>
+        pipes.read *> pipes.read.void
+    }
+  }
+
+  test("the server ends when stdin closes while a subscription is open") {
+    withServer { pipes =>
+      pipes.write(
+        stateless(JsonRpcRequest(RequestId.NumberId(1), McpMethod.SubscriptionsListen, None))
+      ) *> pipes.read.void
+    }
+  }
+
+  test("the server ends when stdin closes while a tool is stuck") {
+    withServer(StdioConfig(shutdownTimeout = 200.millis)) { pipes =>
+      pipes.write(initialize) *> pipes.read *> pipes.write(callTool(2, "stuck")) *>
+        IO.sleep(100.millis)
     }
   }

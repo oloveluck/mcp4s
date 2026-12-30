@@ -79,15 +79,15 @@ final private[transport] class ServerSession[F[_]] private (
   /** Number of server-initiated requests awaiting a client response. */
   def pendingRequestCount: F[Int] = correlator.inFlightCount
 
-  /** Fail all pending server-initiated requests (e.g. on disconnect or session expiry). */
-  def cancelPending: F[Unit] =
-    correlator.cancelAll(JsonRpcError(-32000, "Connection closed", None))
+  /** The client is gone: fail the requests waiting for its answer, and every later one. */
+  def clientGone: F[Unit] =
+    correlator.close(JsonRpcError(-32000, "Connection closed", None))
 
   /** Tear the session down: fail pending requests, stop forwarding resource changes, and cancel
     * running tasks. Idempotent.
     */
   def close: F[Unit] =
-    cancelPending *> changesFiber.cancel *> dispatcher.close
+    clientGone *> changesFiber.cancel *> dispatcher.close
 
 private[transport] object ServerSession:
 
