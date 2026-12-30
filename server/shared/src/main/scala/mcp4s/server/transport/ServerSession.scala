@@ -17,6 +17,7 @@
 package mcp4s.server.transport
 
 import cats.effect.{Async, Deferred, Fiber}
+import cats.effect.std.{SecureRandom, UUIDGen}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import io.circe.{Decoder, Json}
@@ -100,12 +101,18 @@ private[transport] object ServerSession:
     for
       correlator    <- RequestCorrelator[F]
       dispatcherDef <- Deferred[F, Dispatcher[F]]
+      random        <- SecureRandom.javaSecuritySecureRandom[F]
+      newUuid = UUIDGen.fromSecureRandom[F](using Async[F], random).randomUUID.map(_.toString)
+      // Clients that share a session must not be able to answer each other's requests.
+      newRequestId =
+        if config.allowReinitialize then newUuid.map(RequestId.StringId(_)) else correlator.nextId
       contextFactory = (reqId: RequestId, progressToken: Option[RequestId]) =>
         dispatcherDef.get.flatMap { dispatcher =>
           dispatcher.clientCapabilities.map { caps =>
             toolContext(
               dispatcher,
               correlator,
+              newRequestId,
               outbound.forRequest(reqId),
               requestTimeout,
               tracer,
@@ -117,7 +124,7 @@ private[transport] object ServerSession:
         }
       dispatcher <-
         given Tracer[F] = tracer
-        Dispatcher.withContext[F](server, contextFactory, config)
+        Dispatcher.withContext[F](server, contextFactory, config, Some(newUuid))
       _ <- dispatcherDef.complete(dispatcher)
       // Resource changes the client subscribed to become notifications/resources/updated on
       // the standalone channel. Runs for the session's lifetime.
@@ -151,6 +158,7 @@ private[transport] object ServerSession:
   private def toolContext[F[_]](
       dispatcher: Dispatcher[F],
       correlator: RequestCorrelator[F],
+      newRequestId: F[RequestId],
       send: JsonRpcMessage => F[Unit],
       requestTimeout: FiniteDuration,
       tracer: Tracer[F],
@@ -161,7 +169,7 @@ private[transport] object ServerSession:
 
     def request[A: Decoder](method: String, params: Json): F[A] =
       for
-        id   <- correlator.nextId
+        id   <- newRequestId
         json <- correlator.request(id, requestTimeout):
           send(JsonRpcRequest(id, method, Some(params)))
         decoded <- json.as[A].liftTo[F]

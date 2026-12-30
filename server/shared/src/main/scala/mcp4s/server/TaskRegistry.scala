@@ -31,7 +31,8 @@ import scala.concurrent.duration.*
 final private[server] class TaskRegistry[F[_]](
     config: Dispatcher.TaskConfig,
     tasks: Ref[F, Map[String, TaskRegistry.Entry[F]]],
-    counter: Ref[F, Long]
+    counter: Ref[F, Long],
+    newId: Option[F[String]]
 )(using F: Temporal[F]):
   import TaskRegistry.*
 
@@ -42,8 +43,9 @@ final private[server] class TaskRegistry[F[_]](
     for
       now <- F.realTime
       _   <- pruneExpired(now)
-      n   <- counter.updateAndGet(_ + 1)
-      id      = s"${now.toMillis.toHexString}-$n"
+      id  <- newId.getOrElse(
+        counter.updateAndGet(_ + 1).map(n => s"${now.toMillis.toHexString}-$n")
+      )
       created = Iso8601.format(now.toMillis)
       task    = Task(
         taskId = id,
@@ -173,11 +175,17 @@ final private[server] class TaskRegistry[F[_]](
 
 private[server] object TaskRegistry:
 
-  def apply[F[_]: Temporal](config: Dispatcher.TaskConfig): F[TaskRegistry[F]] =
+  /** @param newId
+    *   draws task ids; by default they are unique but predictable
+    */
+  def apply[F[_]: Temporal](
+      config: Dispatcher.TaskConfig,
+      newId: Option[F[String]] = None
+  ): F[TaskRegistry[F]] =
     for
       tasks   <- Ref.of[F, Map[String, Entry[F]]](Map.empty)
       counter <- Ref.of[F, Long](0L)
-    yield new TaskRegistry(config, tasks, counter)
+    yield new TaskRegistry(config, tasks, counter, newId)
 
   /** How a task's work ended: its terminal status plus the outcome `tasks/result` returns. */
   final case class Settled(

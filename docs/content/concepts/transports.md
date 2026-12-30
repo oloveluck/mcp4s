@@ -60,6 +60,17 @@ client then starts a new session. The negotiated protocol version travels in the
 deployment, set `enableSessions = false`: there is one shared session, no session header, and
 `initialize` is accepted more than once.
 
+Without sessions the server cannot tell clients apart, so it leaves out what one client could use
+to affect or observe another:
+
+- There is no GET stream (`405`), and so no resource subscriptions or change notifications.
+- `logging/setLevel` is accepted but changes nothing: clients receive every log message.
+- `tasks/list` is not offered. A client follows its own tasks by id, and ids are random.
+
+One thing is still shared: the client capabilities a tool sees are those of the last client that
+initialized. Clients on 2026-07-28 have none of these limits, because each request says what its
+client supports.
+
 Two details shape behaviour you can observe:
 
 - **Every streamed request has its own queue.** Progress, log lines and sampling requests sent
