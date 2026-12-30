@@ -82,8 +82,8 @@ unknown or removed method gets `404`. The reply is plain JSON, unless the handle
 notifications first; then it is an SSE stream that ends with the reply. A
 `subscriptions/listen` stream stays open until the client closes it.
 
-**Security.** A server bound to localhost rejects requests whose `Host` or `Origin` is not local
-(`403`), which blocks DNS rebinding attacks. A deployed server adds authentication and CORS as
+**Security.** A server bound to localhost or `0.0.0.0` rejects requests whose `Host` or `Origin`
+is not local (`403`), which blocks DNS rebinding attacks. A deployed server adds authentication and CORS as
 ordinary http4s middleware on `server.http(config).routes`; see
 [Security](../guides/security.md).
 
@@ -94,6 +94,10 @@ connection gets its own dispatcher, so state belongs to the connection. Incoming
 handled under a supervisor scoped to the connection. A handler still running when the socket
 closes is cancelled rather than leaked, and a handler waiting for a sampling answer does not
 block the frame that carries it.
+
+Browsers let any web page open a WebSocket to any host. The server therefore checks the `Origin`
+of an upgrade by the same rule as HTTP, and refuses a foreign one with `403`. List the origins of
+your own pages in `WebSocketConfig.allowedOrigins`.
 
 The WebSocket *client* transport is JVM-only, because it is built on the JDK's HTTP client.
 

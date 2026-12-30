@@ -28,6 +28,8 @@ import mcp4s.server.*
 import mcp4s.server.transport.*
 import mcp4s.client.transport.*
 import munit.CatsEffectSuite
+import org.http4s.{Header, Request, Status, Uri}
+import org.http4s.ember.client.EmberClientBuilder
 
 class WebSocketIntegrationSpec extends CatsEffectSuite:
 
@@ -376,3 +378,51 @@ class WebSocketIntegrationSpec extends CatsEffectSuite:
         assertEquals(result1.isError.getOrElse(false), false)
         assertEquals(result2.isError.getOrElse(false), false)
   }
+
+  // === Refused and incomplete upgrades ===
+
+  private def upgrade(port: Int, headers: (String, String)*): Request[IO] =
+    val base = List(
+      "Connection"            -> "Upgrade",
+      "Upgrade"               -> "websocket",
+      "Sec-WebSocket-Version" -> "13",
+      "Sec-WebSocket-Key"     -> "dGhlIHNhbXBsZSBub25jZQ=="
+    )
+    Request[IO](uri = Uri.unsafeFromString(s"http://localhost:$port/ws"))
+      .putHeaders((base ++ headers).map((k, v) => Header.ToRaw.keyValuesToRaw(k -> v))*)
+
+  private def status(request: Request[IO]): IO[Status] =
+    EmberClientBuilder.default[IO].build.use(_.run(request).use(r => IO.pure(r.status)))
+
+  test("an upgrade from a foreign web page is refused") {
+    wsServerResource.use { server =>
+      val port = server.address.getPort
+      for
+        foreign <- status(upgrade(port, "Origin" -> "https://evil.example"))
+        opaque  <- status(upgrade(port, "Origin" -> "null"))
+        local   <- status(upgrade(port, "Origin" -> "http://localhost:1234"))
+      yield
+        assertEquals(foreign, Status.Forbidden)
+        assertEquals(opaque, Status.Forbidden)
+        assertNotEquals(local, Status.Forbidden)
+    }
+  }
+
+  test("a request that never upgrades leaves nothing running") {
+    Ref[IO].of(0).flatMap { open =>
+      val watching = createTestServer.watching(open)
+      WebSocketTransport.serve[IO](watching, WebSocketConfig(port = port"0")).use { server =>
+        val plain = Uri.unsafeFromString(s"http://localhost:${server.address.getPort}/ws")
+        status(Request[IO](uri = plain)) *> IO.sleep(200.millis) *>
+          open.get.map(assertEquals(_, 0))
+      }
+    }
+  }
+
+  extension (server: Server[IO])
+    /** `server`, counting the subscribers to its resource changes in `open`. */
+    private def watching(open: Ref[IO, Int]): Server[IO] =
+      new Server[IO]:
+        export server.{resourceChanges as _, *}
+        override def resourceChanges: fs2.Stream[IO, String] =
+          fs2.Stream.bracket(open.update(_ + 1))(_ => open.update(_ - 1)) >> fs2.Stream.never[IO]

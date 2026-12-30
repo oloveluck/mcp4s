@@ -111,44 +111,7 @@ object HttpTransport:
   /** JSON-RPC error code for invalid session */
   private val InvalidSessionErrorCode = -32000
 
-  /** Valid localhost patterns for DNS rebinding protection */
-  private val LocalhostPatterns = Set("localhost", "127.0.0.1", "[::1]", "::1")
-
   private val SseMediaType = MediaType.`text/event-stream`
-
-  /** Check if a host configuration indicates localhost binding */
-  private def isLocalhostBinding(host: Host): Boolean =
-    val hostStr = host.toString
-    hostStr == "localhost" || hostStr == "127.0.0.1" || hostStr == "::1" || hostStr == "[::1]" || hostStr == "0.0.0.0"
-
-  private def hostnameOf(hostHeader: String): String =
-    // "[::1]:3000" keeps its brackets; "localhost:3000" drops the port.
-    if hostHeader.startsWith("[") then hostHeader.takeWhile(_ != ']') + "]"
-    else hostHeader.split(":").head.toLowerCase
-
-  /** DNS rebinding protection: on a localhost binding the `Host` header must name localhost. */
-  private def isValidHostHeader[F[_]](req: Request[F], config: HttpConfig): Boolean =
-    !isLocalhostBinding(config.host) ||
-      req.headers.get(CIString("Host")).map(_.head.value).forall { h =>
-        LocalhostPatterns.contains(hostnameOf(h))
-      }
-
-  /** Origin validation (spec: MUST validate; invalid Origin → 403). Explicitly allowed origins
-    * always pass; on a localhost binding, localhost origins pass too; elsewhere, without an
-    * allowlist, any Origin passes (the deployment is expected to front this with its own policy).
-    */
-  private def isValidOrigin[F[_]](req: Request[F], config: HttpConfig): Boolean =
-    req.headers.get(CIString("Origin")).map(_.head.value).forall { origin =>
-      config.allowedOrigins.contains(origin) || {
-        val originHost = Uri
-          .fromString(origin)
-          .toOption
-          .flatMap(_.host)
-          .map(h => hostnameOf(h.value.toLowerCase))
-        if isLocalhostBinding(config.host) then originHost.exists(LocalhostPatterns.contains)
-        else config.allowedOrigins.isEmpty
-      }
-    }
 
   /** Check if request accepts SSE responses */
   private def acceptsSSE[F[_]](req: Request[F]): Boolean =
@@ -269,7 +232,9 @@ object HttpTransport:
     private def guarded(req: Request[F], method: String)(
         handle: Span[F] => F[Response[F]]
     ): F[Response[F]] =
-      if !isValidHostHeader(req, config) || !isValidOrigin(req, config) then
+      if !LocalBinding.isValidHost(req, config.host) ||
+        !LocalBinding.isValidOrigin(req, config.host, config.allowedOrigins)
+      then
         Forbidden(
           JsonRpcErrorResponse(
             RequestId.NullId,

@@ -48,7 +48,9 @@ final case class WebSocketConfig(
     maxQueueSize: Int = 1000,
     /** Request timeout for pending server-to-client operations (e.g. sampling) */
     requestTimeout: FiniteDuration = 5.minutes,
-    stateless: StatelessConfig = StatelessConfig.default
+    stateless: StatelessConfig = StatelessConfig.default,
+    /** Origins whose web pages may connect, besides localhost ones on a localhost binding. */
+    allowedOrigins: Set[String] = Set.empty
 )
 
 object WebSocketConfig:
@@ -63,7 +65,9 @@ object WebSocketConfig:
   * Supports server-to-client sampling requests when the client advertises sampling capability.
   *
   * Endpoints:
-  *   - GET /ws: WebSocket upgrade endpoint for bidirectional JSON-RPC
+  *   - GET /ws: WebSocket upgrade endpoint for bidirectional JSON-RPC. Browsers let any web page
+  *     open a WebSocket to any host, so an upgrade with a foreign `Origin` is refused with 403, by
+  *     the same rule as [[HttpTransport]].
   *   - GET /health: Health check endpoint
   */
 object WebSocketTransport:
@@ -89,6 +93,10 @@ object WebSocketTransport:
     import dsl.*
 
     HttpRoutes.of[F] {
+      case req @ GET -> Root / config.path
+          if !LocalBinding.isValidOrigin(req, config.host, config.allowedOrigins) =>
+        Forbidden("Invalid Origin header")
+
       case GET -> Root / config.path =>
         createWebSocket(server, wsb, summon[Tracer[F]], config)
 
@@ -126,22 +134,26 @@ object WebSocketTransport:
       outQueue <- Queue.bounded[F, WebSocketFrame](config.maxQueueSize)
       send = (message: JsonRpcMessage) =>
         outQueue.offer(WebSocketFrame.Text(message.asJson.noSpaces))
-      session <- ServerSession
-        .create[F](server, Outbound.uniform(send), config.requestTimeout, tracer)
       response <-
+        // Opened by the first read of an established socket: a request that never completes the
+        // upgrade must not leave a session behind.
         // Incoming frames are handled under a connection-scoped Supervisor: dispatch runs in its
         // own fiber so the receive pipe stays free (a tool may await a sampling/elicitation round
         // trip whose answer is a later frame), and a handler still running when the socket closes
         // is cancelled rather than leaked.
         val connection = for
+          session <- CatsResource.make(
+            ServerSession
+              .create[F](server, Outbound.uniform(send), config.requestTimeout, tracer)
+          )(_.close)
           supervisor <- Supervisor[F]
           handler    <- StatelessHandler[F](server, config.stateless)(using Async[F], tracer)
           modern     <- CatsResource.make(ModernRouter[F](handler))(_.close)
-        yield (supervisor, modern)
+        yield (session, supervisor, modern)
         val receive: Pipe[F, WebSocketFrame, Unit] = in =>
           Stream
             .resource(connection)
-            .flatMap { (supervisor, modern) =>
+            .flatMap { (session, supervisor, modern) =>
               in.evalMap {
                 case WebSocketFrame.Text(text, _) =>
                   tracer
@@ -151,7 +163,6 @@ object WebSocketTransport:
                 case _                         => Async[F].unit
               }
             }
-            .onFinalize(session.close)
 
         wsb.build(Stream.fromQueueUnterminated(outQueue), receive)
     yield response
