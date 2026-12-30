@@ -59,7 +59,8 @@ private[mcp4s] object JsonSchemaRenderer:
   def renderProperty[A](schema: Schema[A]): JsonSchemaProperty =
     schema match
       case Primitive(tag, desc) =>
-        JsonSchemaProperty(Some(tag.jsonType), desc)
+        // Without a type, any value is valid.
+        JsonSchemaProperty(Option.unless(tag == PrimitiveTag.PJson)(tag.jsonType), desc)
 
       case Struct(_, fields, _, desc) =>
         val required = requiredLabels(fields)
@@ -127,14 +128,7 @@ private[mcp4s] object JsonSchemaRenderer:
 
   /** A field is not required when it is Option-typed or has a constructor default. */
   private def isOptionalField[A](field: Field[A, ?]): Boolean =
-    field.default.isDefined || isOptionalSchema(field.schema)
-
-  private def isOptionalSchema(schema: Schema[?]): Boolean =
-    schema match
-      case _: Optional[?]              => true
-      case Bijection(underlying, _, _) => isOptionalSchema(underlying)
-      case lz: Lazily[?]               => isOptionalSchema(lz.underlying)
-      case _                           => false
+    field.default.isDefined || isOptional(field.schema)
 
   private def encodeDefault[A, B](field: Field[A, B], default: B): Json =
     field.schema.encoder(default)

@@ -39,7 +39,8 @@ case class ForecastArgs(
 
 - case classes;
 - Scala 3 enums, as string enums;
-- sealed hierarchies with payloads, as `oneOf` with a `type` discriminator;
+- sealed hierarchies with payloads, as `oneOf` with a `type` discriminator, so that no case can
+  have a field named `type`;
 - `Option`, constructor defaults, the standard collections and `Map[String, V]`.
 
 Nested types do not need their own `derives` clause. The `@description` annotation is read at
@@ -47,10 +48,13 @@ compile time. On the class, it becomes the tool or prompt description; on a fiel
 that property. Write them: they are what the model reads.
 
 A field is optional when its type is an `Option` or it has a default. A default is also shown in
-the schema and applied when the field is missing.
+the schema and applied when the field is missing or `null`, because models often send `null` for
+what they leave out.
 
 For recursive types, break the cycle with `Schema.defer`. For wrapper types, map an existing
-schema with `Schema.bijection`. A field whose type has neither a `Schema` nor a `Mirror` is a
+schema with `Schema.bijection`, for example `Schema.bijection[String, UUID](UUID.fromString, _.toString)`.
+When the conversion throws, the argument is refused with the exception's message. A `Json` field
+accepts any value. A field whose type has neither a `Schema` nor a `Mirror` is a
 compile error, not a surprise at runtime.
 
 ## Where it is used

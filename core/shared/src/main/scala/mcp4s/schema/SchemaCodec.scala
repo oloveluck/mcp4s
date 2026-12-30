@@ -19,6 +19,7 @@ package mcp4s.schema
 import io.circe.{Decoder, DecodingFailure, Encoder, HCursor, Json}
 
 import scala.annotation.tailrec
+import scala.util.control.NonFatal
 
 /** Compiles a [[Schema]] into circe codecs. Because both directions come from the same schema
   * value, the wire format can never diverge from the advertised JSON Schema.
@@ -79,7 +80,7 @@ private[mcp4s] object SchemaCodec:
 
   def decoder[A](schema: Schema[A]): Decoder[A] =
     schema match
-      case Primitive(tag, _) => tag.decoder
+      case Primitive(tag, _) => explained(tag)
 
       case Struct(name, fields, make, _) =>
         Decoder.instance { cursor =>
@@ -122,15 +123,14 @@ private[mcp4s] object SchemaCodec:
           }
         }
 
-      case Bijection(underlying, to, _) => underlying.decoder.map(to)
+      case Bijection(underlying, to, _) => underlying.decoder.emap(convert(to))
 
       case lz: Lazily[A] => Decoder.instance(cursor => lz.underlying.decoder(cursor))
 
   private def encodeField[S](field: Field[S, ?], value: S): Option[(String, Json)] =
     val fieldValue = field.get(value)
-    field.schema match
-      case _: Optional[?] if fieldValue == None => None
-      case schema => Some(field.label -> schema.asInstanceOf[Schema[Any]].encoder(fieldValue))
+    val encoded    = field.schema.asInstanceOf[Schema[Any]].encoder(fieldValue)
+    Option.unless(encoded.isNull && isOptional(field.schema))(field.label -> encoded)
 
   /** Decode the fields in order, stopping at the first failure. */
   private def decodeFields[S](
@@ -147,10 +147,32 @@ private[mcp4s] object SchemaCodec:
           case Left(failure) => Left(failure)
     loop(0)
 
+  /** A field that is missing takes its default. So does one that is `null`, which language models
+    * often send for what they leave out, unless `null` is a value of its type.
+    */
   private def decodeField[S, B](cursor: HCursor, field: Field[S, B]): Decoder.Result[B] =
-    val fieldCursor = cursor.downField(field.label)
-    if fieldCursor.failed then
-      field.default match
-        case Some(default) => Right(default)
-        case None          => field.schema.decoder.tryDecode(fieldCursor)
-    else field.schema.decoder.tryDecode(fieldCursor)
+    val fieldCursor  = cursor.downField(field.label)
+    lazy val decoded = field.schema.decoder.tryDecode(fieldCursor)
+    field.default match
+      case Some(default) if fieldCursor.failed                                   => Right(default)
+      case Some(default) if decoded.isLeft && fieldCursor.focus.exists(_.isNull) => Right(default)
+      case _                                                                     => decoded
+
+  /** Apply the conversion of a [[Schema.Bijection]]. One like `UUID.fromString` throws on a value
+    * it does not accept, which is the caller's mistake and not a failure of the server.
+    */
+  def convert[A, B](to: A => B)(value: A): Either[String, B] =
+    try Right(to(value))
+    catch case NonFatal(e) => Left(Option(e.getMessage).getOrElse(e.getClass.getSimpleName))
+
+  /** circe's number and boolean decoders name only the Scala type when they fail. */
+  private def explained[A](tag: PrimitiveTag[A]): Decoder[A] =
+    Decoder.instance { cursor =>
+      tag.decoder(cursor).left.map { _ =>
+        val value   = cursor.value
+        val inRange = tag.jsonType != "integer" || value.asNumber.flatMap(_.toBigInt).isEmpty
+        val reason  =
+          if inRange then s"with wrong type, expecting ${tag.jsonType}" else "which is out of range"
+        DecodingFailure(s"Got value '${value.noSpaces}' $reason", cursor.history)
+      }
+    }
