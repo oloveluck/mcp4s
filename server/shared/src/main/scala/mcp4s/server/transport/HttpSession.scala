@@ -63,12 +63,16 @@ final class HttpSession[F[_]] private (
   /** Update the last access time to now */
   def touch: F[Unit] = F.realTime.flatMap(lastAccessedRef.set)
 
-  /** Check if this session has expired based on the configured timeout */
+  /** Whether the client has been gone for longer than the configured timeout. A client with an open
+    * stream is still there: it may be waiting for a slow tool or for resource updates.
+    */
   def isExpired: F[Boolean] =
     for
-      now  <- F.realTime
-      last <- lastAccessedRef.get
-    yield (now - last) > config.timeout
+      now       <- F.realTime
+      last      <- lastAccessedRef.get
+      answering <- streams.get.map(_.nonEmpty)
+      listening <- hasStandaloneStream
+    yield !answering && !listening && (now - last) > config.timeout
 
   /** Get the number of pending requests awaiting responses */
   def pendingRequestCount: F[Int] = session.pendingRequestCount
@@ -90,7 +94,7 @@ final class HttpSession[F[_]] private (
   private[transport] def requestStream(reqId: RequestId): CatsResource[F, HttpSession.Stream[F]] =
     CatsResource.make(
       newStream.flatTap(s => streams.update(_ + (reqId -> s)))
-    )(s => streams.update(_ - reqId) *> s.close)
+    )(s => touch *> streams.update(_ - reqId) *> s.close)
 
   /** Open the standalone (GET) stream, or `None` if one is already attached — a session carries at
     * most one.
@@ -103,7 +107,7 @@ final class HttpSession[F[_]] private (
           case existing => (existing, None)
         }
       }
-    )(_.traverse_(s => standalone.update(_.filterNot(_ eq s)) *> s.close))
+    )(_.traverse_(s => touch *> standalone.update(_.filterNot(_ eq s)) *> s.close))
 
   private def newStream: F[HttpSession.Stream[F]] =
     for

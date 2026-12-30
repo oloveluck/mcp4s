@@ -432,7 +432,7 @@ object HttpTransport:
         outcome   <- Deferred[F, StatelessHandler.Outcome[F]]
         emit = (m: JsonRpcMessage) =>
           if sse then streaming.complete(()) *> queue.offer(Some(m)) else F.unit
-        fiber <- stateless
+        handler = stateless
           .handle(request, emit)
           .flatTap(outcome.complete)
           .flatMap {
@@ -440,8 +440,12 @@ object HttpTransport:
               queue.offer(Some(msg)) *> queue.offer(None)
             case StatelessHandler.Outcome.Listen(_, _) => F.unit
           }
-          .start
-        raced <- F.race(streaming.get, outcome.get)
+        // Until there is a response whose end can stop the handler, cancelling the request does.
+        (fiber, raced) <- F.uncancelable { poll =>
+          handler.start.flatMap { fiber =>
+            F.onCancel(poll(F.race(streaming.get, outcome.get)), fiber.cancel).tupleLeft(fiber)
+          }
+        }
         // Both can finish together: once any notification is queued, the reply must follow it on
         // the stream rather than replace it with a bare JSON body.
         started <- streaming.tryGet
