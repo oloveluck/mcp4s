@@ -49,6 +49,9 @@ large files as arguments, and count on Base64 making them a third larger.
 
 - **`Request timed out after …`.** The server did not answer within `Timeouts.request`, 5 minutes
   by default. The client also tells the server to stop working on the call.
+- **`The server closed the connection before it answered`.** The server or a proxy ended the HTTP
+  response early, for example because it crashed. The call may have run, so repeat it only if that
+  is safe.
 - **`Connection closed`.** The connection is gone, and later calls on it fail at once. Acquire the
   connection `Resource` again.
 - **A call made inside a progress callback never returns.** Progress callbacks run before anything

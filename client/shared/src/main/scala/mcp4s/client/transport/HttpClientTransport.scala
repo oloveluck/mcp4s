@@ -253,58 +253,119 @@ object HttpClientTransport:
         }
 
     /** Consume the response to a posted request: capture the session id, then enqueue every
-      * JSON-RPC message it carries until the terminal response for `requestId` arrives.
+      * JSON-RPC message it carries until the terminal response for `requestId` arrives. Fails if
+      * the connection ends before that.
       */
     private def drainResponse(
         requestId: RequestId,
         response: CatsResource[F, Response[F]]
     ): F[Unit] =
-      response.use { resp =>
-        val captureSession =
-          resp.headers.get(SessionHeaderName) match
-            case Some(values) => sessionIdRef.update(_.orElse(Some(values.head.value)))
-            case None         => F.unit
+      response
+        .use { resp =>
+          val captureSession =
+            resp.headers.get(SessionHeaderName) match
+              case Some(values) => sessionIdRef.update(_.orElse(Some(values.head.value)))
+              case None         => F.unit
 
-        val consume =
-          if isSse(resp) then
-            sseMessages(resp)
-              .evalTap(inbox.offer)
-              .takeThrough {
-                case JsonRpcResponse(id, _)      => id != requestId
-                case JsonRpcErrorResponse(id, _) => id != requestId
-                case _                           => true
+          val consume =
+            if isSse(resp) then readUntilAnswered(requestId, resp)
+            else
+              resp.asJson.flatMap { json =>
+                json.as[JsonRpcMessage] match
+                  case Right(message) => inbox.offer(message).as(answered)
+                  case Left(err)      =>
+                    F.raiseError[Option[Cut]](
+                      McpError.InternalError(s"Failed to parse response: ${err.getMessage}")
+                    )
               }
-              .compile
-              .drain
-          else
-            resp.asJson.flatMap { json =>
-              json.as[JsonRpcMessage] match
-                case Right(message) => inbox.offer(message)
-                case Left(err)      =>
-                  F.raiseError[Unit](
-                    McpError.InternalError(s"Failed to parse response: ${err.getMessage}")
-                  )
-            }
 
-        if resp.status.isSuccess then captureSession *> consume
-        else
-          // A 2026-07-28 server answers protocol errors with a 4xx status and a JSON-RPC error
-          // body; hand that to the waiting request so its code (e.g. -32022) survives.
-          resp.bodyText.compile.string.attempt.flatMap { body =>
-            body.toOption.flatMap(b =>
-              io.circe.parser.parse(b).flatMap(_.as[JsonRpcErrorResponse]).toOption
-            ) match
-              case Some(err) =>
-                val forgetSession =
-                  if resp.status == Status.NotFound then sessionIdRef.set(None) else F.unit
-                forgetSession *> inbox.offer(
-                  JsonRpcErrorResponse(
-                    if err.id == RequestId.NullId then requestId else err.id,
-                    err.error
-                  )
-                )
-              case None => checkStatus(resp.withEntity(body.getOrElse("")))
+          if resp.status.isSuccess then captureSession *> consume
+          else
+            // A 2026-07-28 server answers protocol errors with a 4xx status and a JSON-RPC error
+            // body; hand that to the waiting request so its code (e.g. -32022) survives.
+            resp.bodyText.compile.string.attempt
+              .flatMap { body =>
+                body.toOption.flatMap(b =>
+                  io.circe.parser.parse(b).flatMap(_.as[JsonRpcErrorResponse]).toOption
+                ) match
+                  case Some(err) =>
+                    val forgetSession =
+                      if resp.status == Status.NotFound then sessionIdRef.set(None) else F.unit
+                    forgetSession *> inbox.offer(
+                      JsonRpcErrorResponse(
+                        if err.id == RequestId.NullId then requestId else err.id,
+                        err.error
+                      )
+                    )
+                  case None => checkStatus(resp.withEntity(body.getOrElse("")))
+              }
+              .as(answered)
+        }
+        .flatMap(_.traverse_(cut => resume(requestId, cut, cut.retry.getOrElse(Duration.Zero))))
+
+    /** Where a response stream ended that did not carry the response. */
+    final private case class Cut(lastEvent: Option[String], retry: Option[FiniteDuration])
+
+    private val answered: Option[Cut] = None
+
+    /** Enqueue the messages of a stream up to the response to `requestId`. */
+    private def readUntilAnswered(requestId: RequestId, resp: Response[F]): F[Option[Cut]] =
+      Ref.of[F, Cut](Cut(None, None)).flatMap { position =>
+        val note = (event: ServerSentEvent) =>
+          position.update(p =>
+            Cut(event.id.map(_.value).orElse(p.lastEvent), event.retry.orElse(p.retry))
+          )
+        sseMessages(resp, note)
+          .evalTap(inbox.offer)
+          .exists {
+            case JsonRpcResponse(id, _)      => id == requestId
+            case JsonRpcErrorResponse(id, _) => id == requestId
+            case _                           => false
           }
+          .compile
+          .lastOrError
+          .recover { case err if !err.isInstanceOf[McpError] => false }
+          .flatMap(done => if done then F.pure(answered) else position.get.map(Some(_)))
+      }
+
+    /** Read on where a response stream was cut. On session-based revisions a server may close one
+      * early, and deliver the rest to a GET that names the last event.
+      */
+    private def resume(requestId: RequestId, cut: Cut, wait: FiniteDuration): F[Unit] =
+      val lost = F.raiseError[Unit](
+        McpError.InternalError("The server closed the connection before it answered")
+      )
+      (cut.lastEvent, versionRef.get.map(_.exists(McpVersion.isModern))) match
+        case (None, _)              => lost
+        case (Some(last), isModern) =>
+          val rest = F.sleep(wait) *> getStream(Some(last)).flatMap(_.use { resp =>
+            if resp.status.isSuccess && isSse(resp) then
+              readUntilAnswered(requestId, resp).map(_.asRight[Unit])
+            else F.pure(Left(()))
+          })
+          isModern.ifM(
+            lost,
+            rest.recover { case err if !err.isInstanceOf[McpError] => Left(()) }.flatMap {
+              case Left(_)           => lost
+              case Right(None)       => F.unit
+              case Right(Some(next)) =>
+                val retry = next.retry.orElse(cut.retry)
+                resume(
+                  requestId,
+                  Cut(next.lastEvent.orElse(cut.lastEvent), retry),
+                  retry.getOrElse(1.second)
+                )
+            }
+          )
+
+    /** A GET stream, continued after `lastEvent` if there is one. */
+    private def getStream(lastEvent: Option[String]): F[CatsResource[F, Response[F]]] =
+      headers.map { hs =>
+        val resume = lastEvent.map(id => Header.Raw(CIString("Last-Event-ID"), id)).toList
+        httpClient.run(
+          Request[F](method = Method.GET, uri = endpointUri, headers = hs ++ Headers(resume))
+            .putHeaders(Header.Raw(AcceptHeaderName, "text/event-stream"))
+        )
       }
 
     private def isSse(resp: Response[F]): Boolean =
@@ -315,10 +376,13 @@ object HttpClientTransport:
     /** The JSON-RPC messages on an SSE body. Priming events (empty data) and comments carry no
       * message and are skipped.
       */
-    private def sseMessages(resp: Response[F]): Stream[F, JsonRpcMessage] =
+    private def sseMessages(
+        resp: Response[F],
+        note: ServerSentEvent => F[Unit]
+    ): Stream[F, JsonRpcMessage] =
       resp.body
         .through(ServerSentEvent.decoder[F])
-        .evalTap(event => event.id.traverse_(id => lastEventRef.set(Some(id.value))))
+        .evalTap(note)
         .evalMapFilter { event =>
           event.data.map(_.trim).filter(_.nonEmpty) match
             case None       => F.pure(Option.empty[JsonRpcMessage])
@@ -336,20 +400,14 @@ object HttpClientTransport:
       */
     private def listen: F[Unit] =
       def once: F[Boolean] =
-        (headers, lastEventRef.get).tupled.flatMap { (hs, lastEvent) =>
-          // Resume after the last event seen, so a stream the server closed mid-request can
-          // deliver what was missed.
-          val resume = lastEvent.map(id => Header.Raw(CIString("Last-Event-ID"), id)).toList
-          httpClient
-            .run(
-              Request[F](method = Method.GET, uri = endpointUri, headers = hs ++ Headers(resume))
-                .putHeaders(Header.Raw(AcceptHeaderName, "text/event-stream"))
-            )
-            .use { resp =>
-              if resp.status.isSuccess && isSse(resp) then
-                sseMessages(resp).evalMap(inbox.offer).compile.drain.as(true)
-              else F.pure(resp.status.responseClass == Status.ServerError)
-            }
-            .handleError(_ => true)
-        }
+        val note = (event: ServerSentEvent) =>
+          event.id.traverse_(id => lastEventRef.set(Some(id.value)))
+        lastEventRef.get
+          .flatMap(getStream)
+          .flatMap(_.use { resp =>
+            if resp.status.isSuccess && isSse(resp) then
+              sseMessages(resp, note).evalMap(inbox.offer).compile.drain.as(true)
+            else F.pure(resp.status.responseClass == Status.ServerError)
+          })
+          .handleError(_ => true)
       once.flatMap(retry => if retry then F.sleep(1.second) *> listen else F.unit)
