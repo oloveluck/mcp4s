@@ -455,6 +455,23 @@ class WebSocketIntegrationSpec extends CatsEffectSuite:
     }
   }
 
+  test("a reply is not held back until the client acknowledges its first bytes") {
+    WebSocketTransport.serve[IO](createTestServer, WebSocketConfig(port = port"0")).use { server =>
+      WebSocketClientTransport
+        .connect[IO](
+          McpClient.from[IO](ClientInfo("quick", "1.0.0")),
+          WebSocketTransportConfig(s"ws://localhost:${server.address.getPort}/ws")
+        )
+        .use { conn =>
+          // Clients delay acknowledgements by about 40 ms, which even the fastest call would show,
+          // but not those of the first packets on a connection.
+          conn.ping.timed.map(_._1).replicateA(60).map(_.drop(40)).map { times =>
+            assert(times.min < 30.millis, s"fastest: ${times.min}")
+          }
+        }
+    }
+  }
+
   extension (server: Server[IO])
     /** `server`, counting the subscribers to its resource changes in `open`. */
     private def watching(open: Ref[IO, Int]): Server[IO] =
