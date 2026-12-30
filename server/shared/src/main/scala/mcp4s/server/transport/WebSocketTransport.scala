@@ -21,7 +21,7 @@ import cats.effect.std.{Queue, Supervisor}
 import cats.syntax.all.*
 import com.comcast.ip4s.{host, port, Host, Port}
 import fs2.{Pipe, Stream}
-import fs2.io.net.Network
+import fs2.io.net.{Network, SocketOption}
 import io.circe.*
 import io.circe.parser.*
 import io.circe.syntax.*
@@ -136,6 +136,9 @@ object WebSocketTransport:
         .default[F]
         .withHost(config.host)
         .withPort(config.port)
+        // Ember writes a frame's header and payload separately. Without this TCP holds the payload
+        // back until the client acknowledges the header, which takes about 40 ms.
+        .withAdditionalSocketOptions(List(SocketOption.noDelay(true)))
         .withHttpWebSocketApp(wsb =>
           Router("/" -> routes(server, wsb, config, Some(shutdown))).orNotFound
         )
