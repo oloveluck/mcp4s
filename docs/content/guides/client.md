@@ -115,9 +115,9 @@ for that one call. It returns `ToolCallOutcome.Completed(result)` if the server 
 or `ToolCallOutcome.Created(task)` if the call became a task:
 
 ```scala
-val args = Json.obj("scene" -> Json.fromString("intro"))
+val scene = Json.obj("scene" -> Json.fromString("intro"))
 
-conn.tasks.callTool("render", args).flatMap {
+conn.tasks.callTool("render", scene).flatMap {
   case ToolCallOutcome.Completed(result) => IO.pure(result)
   case ToolCallOutcome.Created(task)     => conn.tasks.await(task.taskId)
 }
