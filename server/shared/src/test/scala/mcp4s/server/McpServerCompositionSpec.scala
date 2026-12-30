@@ -154,6 +154,44 @@ class ServerCompositionSpec extends CatsEffectSuite:
 
   // === Basic Composition Tests ===
 
+  test("composed servers offer whatever either of them offers") {
+    def withCapabilities(caps: ServerCapabilities): Server[IO] =
+      val base = serverWithAdd
+      new Server[IO]:
+        export base.{
+          callToolWithContext as _,
+          capabilities as _,
+          complete as _,
+          getPromptWithContext as _,
+          instructions as _,
+          listChanges as _,
+          resourceChanges as _,
+          taskStart as _,
+          *
+        }
+        val capabilities: ServerCapabilities = caps
+    val fixed = withCapabilities(
+      ServerCapabilities(
+        tools = Some(ToolsCapability()),
+        resources = Some(ResourcesCapability(subscribe = Some(false), listChanged = Some(true))),
+        prompts = Some(PromptsCapability(listChanged = Some(false)))
+      )
+    )
+    val changing = withCapabilities(
+      ServerCapabilities(
+        tools = Some(ToolsCapability(listChanged = Some(true))),
+        resources = Some(ResourcesCapability(subscribe = Some(true))),
+        prompts = Some(PromptsCapability(listChanged = Some(true)))
+      )
+    )
+    List(fixed |+| changing, changing |+| fixed).foreach { composed =>
+      assertEquals(composed.capabilities.tools.flatMap(_.listChanged), Some(true))
+      assertEquals(composed.capabilities.resources.flatMap(_.subscribe), Some(true))
+      assertEquals(composed.capabilities.resources.flatMap(_.listChanged), Some(true))
+      assertEquals(composed.capabilities.prompts.flatMap(_.listChanged), Some(true))
+    }
+  }
+
   test("combine merges tools from both servers") {
     val combined = serverWithAdd |+| serverWithSubtract
     for tools <- combined.listTools
