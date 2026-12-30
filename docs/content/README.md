@@ -48,6 +48,7 @@ This example shows the three ideas the library is built on:
 | Choose a transport, or see how one works | [Transports](concepts/transports.md) |
 | Let a tool talk back to the client | [Server-to-client traffic](concepts/server-to-client.md) |
 | Secure, test or benchmark a server | [Guides](guides/README.md) |
+| Find out why something fails | [Troubleshooting](guides/troubleshooting.md) |
 
 These pages explain the design and the decisions behind it. For exact signatures, use the
 Scaladoc and the source. Every Scala snippet on this site is compiled against the real API on
