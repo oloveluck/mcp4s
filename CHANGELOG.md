@@ -13,6 +13,7 @@
   restart. It restores its subscriptions and log level and repeats the refused request. Every later
   call used to fail.
 - `StdioTransportConfig.shutdownTimeout`: how long a server may take to end by itself.
+- `WebSocketConfig.keepAliveInterval`: how often clients are pinged.
 
 ### Changed
 
@@ -33,8 +34,11 @@
   or elicitation request cancels it on the client.
 - The stdio client ends a server by closing its stdin, and terminates it only if it is still running
   after 2 seconds. It used to terminate it at once, before it could clean up.
-- A 2026-07-28 change notification that a client has not read yet is not sent again when the same
-  thing changes once more.
+- A change notification that a client has not read yet is not sent again when the same thing changes
+  once more.
+- A 2026-07-28 HTTP request that takes longer than `HttpConfig.keepAliveInterval` (30 seconds) is
+  answered with an SSE stream instead of a JSON object.
+- `http(url)` without a `Client` waits as long as `Timeouts` says, not as long as Ember's defaults.
 
 ### Performance
 
@@ -43,6 +47,10 @@
 
 ### Fixed
 
+- **WebSocket connections broke after 60 seconds without messages**, also while a tool was running.
+  The server now pings its clients.
+- **2026-07-28 tool calls over HTTP failed after 45 seconds**, or 60 without progress, with the
+  default Ember client.
 - **A single large HTTP request could end a server** by using up its memory.
 - **A client call hung until its timeout, 5 minutes by default, when the server closed the HTTP
   response early**, and a 2026-07-28 subscription stayed silent for good. Both now fail at once. On
@@ -56,8 +64,9 @@
   tool was stuck or a tool was waiting for the client.
 - On stdio, as many tools waiting for the client as `maxConcurrentRequests` kept its answers from
   being read.
-- A client that stopped reading its 2026-07-28 change notifications held them up for every other
-  client.
+- A client that stopped reading its change notifications held them up for every other client.
+- One error in a server's stream of resource or list changes ended the notifications for good. The
+  stream is now started again, after a pause of a second that grows to a minute.
 - Servers combined with `|+|` hid the right server's resource subscriptions and list changes if the
   left one had resources, tools or prompts without them.
 - A `tools/call` refused for its `requestState` left a task behind, which counted towards `maxTasks`

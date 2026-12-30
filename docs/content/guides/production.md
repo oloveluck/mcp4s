@@ -29,6 +29,14 @@ mcp4s does not limit how many requests run at once over HTTP. If your tools are 
 with http4s middleware or a `Semaphore` in the handler. [Security](security.md) shows how to add
 middleware and authentication.
 
+## Allow for slow tools
+
+Proxies close connections that carry nothing, often after 60 seconds. mcp4s therefore sends a sign of
+life every 30 seconds (`keepAliveInterval` in `HttpConfig` and `WebSocketConfig`), so a tool may run
+for minutes. If your proxy is less patient, choose a shorter interval. If it buffers responses, turn
+that off for the MCP path. For work that takes much longer, use
+[tasks](../concepts/server-to-client.md#tasks).
+
 ## Plan for restarts
 
 - **Give the server time to stop.** Make the grace period of your platform longer than
