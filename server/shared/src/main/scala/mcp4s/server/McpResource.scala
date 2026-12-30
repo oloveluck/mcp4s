@@ -23,6 +23,8 @@ import cats.syntax.all.*
 import fs2.Stream
 import mcp4s.protocol.*
 
+import scala.util.matching.Regex
+
 /** Composable resource routes for MCP servers.
   *
   * Resources are standalone typed values that compose via `|+|`. They optionally carry a change
@@ -119,7 +121,9 @@ object Resources:
   /** Create a template resource that matches URI patterns.
     *
     * Template resources define a URI pattern with placeholders (e.g., `api://users/{id}`) and a
-    * handler that receives the actual URI when a matching resource is read.
+    * handler that receives the actual URI when a matching resource is read. The pattern is an RFC
+    * 6570 template: `{id}` stands for one path segment, `{+path}` for any number of them, and
+    * `{?q,limit}` for an optional query.
     *
     * Example:
     * {{{
@@ -141,16 +145,7 @@ object Resources:
         description = if description.isEmpty then None else Some(description)
       )
 
-      // Compile the match pattern once. A URI template like "test://template/{id}/data" becomes
-      // a regex with `{...}` placeholders turned into `[^/]+` segments; everything between
-      // placeholders is quoted so regex metacharacters in the pattern (`?`, `+`, `(`, ...)
-      // match literally.
-      private val templateRegex =
-        uriPattern
-          .split("\\{[^}]+\\}", -1)
-          .map(scala.util.matching.Regex.quote)
-          .mkString("[^/]+")
-          .r
+      private val templateRegex = matcher(uriPattern)
 
       def list: F[List[Resource]]                  = Applicative[F].pure(Nil)
       def listTemplates: F[List[ResourceTemplate]] = Applicative[F].pure(List(resourceTemplate))
@@ -158,6 +153,25 @@ object Resources:
         if templateRegex.matches(uri) then OptionT.liftF(handler(uri))
         else OptionT.none[F, ResourceContent]
       def changes: Stream[F, String] = Stream.empty
+
+  /** A regex for the URIs that `template` expands to. What a placeholder may stand for depends on
+    * its operator; everything between placeholders matches literally.
+    */
+  private def matcher(template: String): Regex =
+    val literals     = Placeholder.split(template).map(Regex.quote)
+    val placeholders = Placeholder.findAllMatchIn(template).map(_.group(1)).map {
+      case "+" => ".+"
+      case "#" => "(?:#.*)?"
+      case "/" => "(?:/[^/]+)*"
+      case "." => "(?:\\.[^/]+)?"
+      case ";" => "(?:;[^/?#]*)?"
+      case "?" => "(?:\\?[^#]*)?"
+      case "&" => "(?:&[^#]*)?"
+      case _   => "[^/]+"
+    }
+    literals.iterator.zipAll(placeholders, "", "").map(_ + _).mkString.r
+
+  private val Placeholder: Regex = "\\{([+#/.;?&]?)[^}]+\\}".r
 
 /** Internal resource factory. Use `Resource` from `import mcp4s.server.dsl.*` instead. */
 private[server] object McpResource:

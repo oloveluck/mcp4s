@@ -89,6 +89,11 @@ val config =
 val resources = readme |+| users |+| config
 ```
 
+The pattern is an [RFC 6570](https://www.rfc-editor.org/rfc/rfc6570) template. `{id}` stands for one
+path segment, `{+path}` for a path with slashes, and `{?q,limit}` for an optional query. If you
+read files for a `{+path}`, check that the result is still inside your directory: a client can ask
+for `../`.
+
 A subscribable resource makes the server advertise `resources.subscribe`. Clients that subscribe
 to its URI receive `notifications/resources/updated` whenever the change stream emits. The stream
 is subscribed to once per session, so derive it from an fs2 `Topic` or `SignallingRef`, not from
