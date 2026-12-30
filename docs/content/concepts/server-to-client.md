@@ -39,9 +39,9 @@ val review = Tool.from[ReviewArgs]
     for
       _      <- ctx.log(LogLevel.Info, s"Reviewing ${args.path}")
       source <- readFile(args.path)
-      _      <- ctx.progress(1, Some(3))
+      _      <- ctx.progress(1, Some(3), Some("Asking the model"))
       reply  <- ctx.sampling.createMessage(askModel(source))
-      _      <- ctx.progress(2, Some(3))
+      _      <- ctx.progress(2, Some(3), Some("Waiting for you"))
       answer <- ctx.elicitation.elicit(confirm)
       result <- answer.action match
         case ElicitAction.Accept =>

@@ -532,7 +532,9 @@ final case class ResourceContentRef(
     mimeType: Option[String] = None,
     text: Option[String] = None,
     annotations: Option[Annotations] = None,
-    _meta: Option[Json] = None
+    _meta: Option[Json] = None,
+    blob: Option[String] = None,      // base64, for binary content
+    resourceMeta: Option[Json] = None // the `_meta` of the resource itself
 ) extends Content:
   def `type`: ContentType = ContentType.Resource
 
@@ -546,7 +548,8 @@ final case class ResourceLinkContent(
     mimeType: Option[String] = None,
     annotations: Option[Annotations] = None,
     size: Option[Long] = None,
-    icons: Option[List[Icon]] = None
+    icons: Option[List[Icon]] = None,
+    _meta: Option[Json] = None
 ) extends Content:
   def `type`: ContentType = ContentType.ResourceLink
 
@@ -555,7 +558,8 @@ final case class ResourceLinkContent(
 final case class ToolResult(
     content: List[Content],
     isError: Option[Boolean] = None,
-    structuredContent: Option[Json] = None
+    structuredContent: Option[Json] = None,
+    _meta: Option[Json] = None
 ):
   /** Extract the first text content, if any */
   def asText: Option[String] =
@@ -628,7 +632,8 @@ final case class ResourceContent(
     uri: String,
     mimeType: Option[String] = None,
     text: Option[String] = None,
-    blob: Option[String] = None
+    blob: Option[String] = None,
+    _meta: Option[Json] = None
 )
 
 object ResourceContent:
@@ -734,7 +739,8 @@ final case class CancelledParams(
 final case class ProgressParams(
     progressToken: RequestId,
     progress: Double,
-    total: Option[Double] = None
+    total: Option[Double] = None,
+    message: Option[String] = None
 )
 
 // === Tasks (SEP-1686, experimental in 2025-11-25) ===

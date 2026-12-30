@@ -212,9 +212,17 @@ private[transport] object ServerSession:
           else F.raiseError(McpError.ElicitationNotSupported)
         }
 
-    def progress(token: RequestId, value: Double, total: Option[Double]): F[Unit] =
+    def progress(
+        token: RequestId,
+        value: Double,
+        total: Option[Double],
+        message: Option[String]
+    ): F[Unit] =
       send(
-        JsonRpcNotification(McpMethod.Progress, Some(ProgressParams(token, value, total).asJson))
+        JsonRpcNotification(
+          McpMethod.Progress,
+          Some(ProgressParams(token, value, total, message).asJson)
+        )
       )
 
     // Honour logging/setLevel: messages below the client's chosen level are not sent.

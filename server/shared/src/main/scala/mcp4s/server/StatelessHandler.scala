@@ -592,12 +592,12 @@ object StatelessHandler:
     private def notify(message: JsonRpcMessage): F[Unit] =
       taskRef.get.flatMap(id => F.whenA(id.isEmpty)(emit(message)))
 
-    def progress(value: Double, total: Option[Double]): F[Unit] =
+    def progress(value: Double, total: Option[Double], message: Option[String]): F[Unit] =
       meta.progressToken.traverse_ { token =>
         notify(
           JsonRpcNotification(
             McpMethod.Progress,
-            Some(ProgressParams(token, value, total).asJson)
+            Some(ProgressParams(token, value, total, message).asJson)
           )
         )
       }

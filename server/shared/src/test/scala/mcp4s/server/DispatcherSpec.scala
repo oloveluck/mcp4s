@@ -483,7 +483,7 @@ class DispatcherSpec extends CatsEffectSuite:
             ElicitationRequester.unsupported[IO],
             reqId,
             progressToken,
-            (token, prog, total) => captured.update(_ :+ (token, prog, total)),
+            (token, prog, total, _) => captured.update(_ :+ (token, prog, total)),
             (_, _, _) => IO.unit
           )
         )
@@ -506,7 +506,7 @@ class DispatcherSpec extends CatsEffectSuite:
       assertEquals(notifications.map(_._2), List(0.0, 50.0, 100.0))
   }
 
-  test("tools/call falls back to request ID when no progressToken in _meta") {
+  test("tools/call reports no progress to a client that gave no progressToken") {
     for
       captured <- Ref.of[IO, List[(RequestId, Double, Option[Double])]](Nil)
       contextFactory = (reqId: RequestId, progressToken: Option[RequestId]) =>
@@ -516,7 +516,7 @@ class DispatcherSpec extends CatsEffectSuite:
             ElicitationRequester.unsupported[IO],
             reqId,
             progressToken,
-            (token, prog, total) => captured.update(_ :+ (token, prog, total)),
+            (token, prog, total, _) => captured.update(_ :+ (token, prog, total)),
             (_, _, _) => IO.unit
           )
         )
@@ -531,10 +531,7 @@ class DispatcherSpec extends CatsEffectSuite:
         )
       )
       notifications <- captured.get
-    yield
-      assertEquals(notifications.length, 3)
-      // Without _meta.progressToken, should fall back to the JSON-RPC request ID
-      notifications.foreach((token, _, _) => assertEquals(token, RequestId.NumberId(1)))
+    yield assertEquals(notifications, Nil)
   }
 
   test("tools/call supports numeric progressToken") {
@@ -547,7 +544,7 @@ class DispatcherSpec extends CatsEffectSuite:
             ElicitationRequester.unsupported[IO],
             reqId,
             progressToken,
-            (token, prog, total) => captured.update(_ :+ (token, prog, total)),
+            (token, prog, total, _) => captured.update(_ :+ (token, prog, total)),
             (_, _, _) => IO.unit
           )
         )

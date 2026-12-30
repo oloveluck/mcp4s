@@ -82,8 +82,10 @@ trait ToolContext[F[_]]:
     *   Current progress value
     * @param total
     *   Optional total value (for percentage calculation)
+    * @param message
+    *   Optional description of what is happening, for the user
     */
-  def progress(progress: Double, total: Option[Double]): F[Unit]
+  def progress(progress: Double, total: Option[Double], message: Option[String] = None): F[Unit]
 
   /** Emit a log message to the client. Dropped when the client did not ask for messages at this
     * level (`logging/setLevel` in legacy sessions, the request's `logLevel` in 2026-07-28).
@@ -109,20 +111,19 @@ object ToolContext:
     * requesters (how a legacy session reaches its client).
     *
     * @param progressToken
-    *   the client's `_meta.progressToken`; progress is reported against it, or against `reqId` when
-    *   absent
+    *   the client's `_meta.progressToken`; without it the client did not ask for progress, and none
+    *   is reported
     */
   def apply[F[_]](
       sampler: SamplingRequester[F],
       eliciter: ElicitationRequester[F],
       reqId: RequestId,
       progressToken: Option[RequestId],
-      progressFn: (RequestId, Double, Option[Double]) => F[Unit],
+      progressFn: (RequestId, Double, Option[Double], Option[String]) => F[Unit],
       loggingFn: (LogLevel, String, Option[Json]) => F[Unit],
       roots: Option[F[ListRootsResult]] = None,
       capabilities: ClientCapabilities = ClientCapabilities()
   )(using F: MonadThrow[F]): ToolContext[F] =
-    val token = progressToken.getOrElse(reqId)
     new ToolContext[F]:
       def sampling: SamplingRequester[F]         = sampler
       def elicitation: ElicitationRequester[F]   = eliciter
@@ -132,8 +133,8 @@ object ToolContext:
         roots.getOrElse(F.raiseError(McpError.CapabilityNotSupported("roots")))
       def inputs(requests: Map[String, InputRequest]): F[InputResponses] =
         sequentialInputs(this, requests)
-      def progress(prog: Double, total: Option[Double]): F[Unit] =
-        progressFn(token, prog, total)
+      def progress(prog: Double, total: Option[Double], message: Option[String]): F[Unit] =
+        progressToken.traverse_(progressFn(_, prog, total, message))
       def log(level: LogLevel, message: String, data: Option[Json]): F[Unit] =
         loggingFn(level, message, data)
       def startTask: F[Unit] = F.unit
@@ -183,6 +184,6 @@ object ToolContext:
     def inputs(requests: Map[String, InputRequest]): F[InputResponses] =
       if requests.isEmpty then F.pure(Map.empty)
       else F.raiseError(McpError.CapabilityNotSupported(requests.values.head.method))
-    def progress(prog: Double, total: Option[Double]): F[Unit]             = F.unit
-    def log(level: LogLevel, message: String, data: Option[Json]): F[Unit] = F.unit
-    def startTask: F[Unit]                                                 = F.unit
+    def progress(prog: Double, total: Option[Double], message: Option[String]): F[Unit] = F.unit
+    def log(level: LogLevel, message: String, data: Option[Json]): F[Unit]              = F.unit
+    def startTask: F[Unit]                                                              = F.unit
