@@ -52,6 +52,11 @@ import scala.concurrent.duration.*
   * @param allowedOrigins
   *   `Origin` values accepted in addition to the localhost origins that are always accepted on a
   *   localhost binding. Requests with any other `Origin` are refused with 403.
+  * @param allowedHosts
+  *   host names the server answers to in addition to localhost, such as `mcp.example.com`. Needed
+  *   when it is bound to `0.0.0.0` (the default) and reached by another name, as in a container:
+  *   other `Host` headers are refused with 403. `*` accepts any; use it only where a proxy or
+  *   authentication keeps web pages out.
   * @param keepAliveInterval
   *   how often an SSE comment is written to idle streams so intermediaries keep them open
   */
@@ -67,7 +72,8 @@ final case class HttpConfig(
     /** How requests of the stateless revision (2026-07-28) are served. */
     stateless: StatelessConfig = StatelessConfig.default,
     /** How long [[HttpTransport.serve]] lets running requests finish when it stops. */
-    shutdownTimeout: FiniteDuration = 30.seconds
+    shutdownTimeout: FiniteDuration = 30.seconds,
+    allowedHosts: Set[String] = Set.empty
 )
 
 object HttpConfig:
@@ -253,15 +259,18 @@ object HttpTransport:
     private def guarded(req: Request[F], method: String)(
         handle: Span[F] => F[Response[F]]
     ): F[Response[F]] =
-      if !LocalBinding.isValidHost(req, config.host) ||
-        !LocalBinding.isValidOrigin(req, config.host, config.allowedOrigins)
-      then
+      def refused(reason: String): F[Response[F]] =
         Forbidden(
-          JsonRpcErrorResponse(
+          errorBody(
             RequestId.NullId,
-            JsonRpcError.invalidRequest("DNS rebinding protection: invalid Host or Origin header")
-          ).asJson
+            JsonRpcError.invalidRequest(s"DNS rebinding protection: $reason")
+          )
         )
+      val refusedHost = LocalBinding.refusedHost(req, config.host, config.allowedHosts)
+      if refusedHost.isDefined then
+        refused(s"Host '${refusedHost.mkString}' is not in HttpConfig.allowedHosts")
+      else if !LocalBinding.isValidOrigin(req, config.host, config.allowedOrigins) then
+        refused("the Origin header is not in HttpConfig.allowedOrigins")
       else
         req.headers.get(ProtocolVersionHeaderName).map(_.head.value.trim) match
           // A POST is checked once its era is known: a modern request answers an unsupported
