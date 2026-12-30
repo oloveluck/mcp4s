@@ -299,14 +299,14 @@ object Dispatcher:
         case McpMethod.LoggingSetLevel =>
           requireInitialized *> params.hcursor
             .get[LogLevel]("level")
-            .liftTo[F]
+            .orInvalidParams
             .flatMap(level => logLevelRef.set(Some(level)))
             .as(Json.obj())
 
         case McpMethod.CompletionComplete =>
           requireInitialized *> params
             .as[CompleteParams]
-            .liftTo[F]
+            .orInvalidParams
             .flatMap(server.complete)
             .map(c => CompleteResult(c).asJson)
 
@@ -328,16 +328,21 @@ object Dispatcher:
         case other =>
           McpError.MethodNotFound(other).raiseError[F, Json]
 
+    /** Params that do not decode are the caller's mistake, not an internal error. */
+    extension [A](decoded: Decoder.Result[A])
+      private def orInvalidParams: F[A] =
+        decoded.leftMap(e => McpError.InvalidParams(e.getMessage)).liftTo[F]
+
     private def uriParam(params: Json): F[String] =
-      params.hcursor.get[String]("uri").liftTo[F]
+      params.hcursor.get[String]("uri").orInvalidParams
 
     private def taskIdParam(params: Json): F[String] =
-      params.hcursor.get[String]("taskId").liftTo[F]
+      params.hcursor.get[String]("taskId").orInvalidParams
 
     private def handleInitialize(params: Json): F[Json] =
       params
         .as[InitializeParams]
-        .liftTo[F]
+        .orInvalidParams
         .flatMap: init =>
           // Version negotiation: echo a supported requested version, otherwise answer with
           // the latest we support and let the client decide whether to continue.
@@ -369,10 +374,10 @@ object Dispatcher:
     private def handleToolsCall(reqId: RequestId, params: Json): F[Json] =
       val cursor = params.hcursor
       for
-        name <- cursor.get[String]("name").liftTo[F]
-        args <- cursor.get[Option[Json]]("arguments").map(_.getOrElse(Json.obj())).liftTo[F]
+        name <- cursor.get[String]("name").orInvalidParams
+        args <- cursor.get[Option[Json]]("arguments").map(_.getOrElse(Json.obj())).orInvalidParams
         progressToken = cursor.downField("_meta").downField("progressToken").as[RequestId].toOption
-        taskMeta <- cursor.get[Option[TaskMetadata]]("task").liftTo[F]
+        taskMeta <- cursor.get[Option[TaskMetadata]]("task").orInvalidParams
         result   <- taskMeta match
           case Some(meta) if tasksEnabled => createTask(reqId, name, args, progressToken, meta)
           case _                          =>
@@ -401,8 +406,8 @@ object Dispatcher:
 
     private def handlePromptsGet(params: Json): F[Json] =
       for
-        name   <- params.hcursor.get[String]("name").liftTo[F]
-        args   <- params.hcursor.get[Option[Map[String, String]]]("arguments").liftTo[F]
+        name   <- params.hcursor.get[String]("name").orInvalidParams
+        args   <- params.hcursor.get[Option[Map[String, String]]]("arguments").orInvalidParams
         result <- server.getPrompt(name, args.getOrElse(Map.empty))
       yield result.asJson
 
