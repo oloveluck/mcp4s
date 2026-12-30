@@ -1,22 +1,23 @@
 # Security
 
 mcp4s does not ship an authentication scheme. It exposes the MCP endpoint as ordinary http4s
-routes, so the standard middleware ecosystem applies, and it implements the protections the spec
-requires of the transport itself.
+routes, so you can use the standard http4s middleware. The transport itself implements the
+protections the spec requires.
 
 ## What the transport does for you
 
 - **DNS rebinding.** A server bound to localhost refuses requests whose `Host` or `Origin` is not
-  a localhost origin (`403`). Browsers on the same machine cannot be tricked into driving it.
-  `HttpConfig.allowedOrigins` whitelists additional origins.
-- **Sessions.** Session ids are random UUIDs and are required on every request after
-  `initialize`; unknown ids get `404`. Sessions expire after `SessionConfig.timeout` of inactivity
-  and are capped at `maxSessions`.
-- **Protocol version.** An unsupported `MCP-Protocol-Version` header is refused with `400`.
+  local, with `403`. A web page in a browser on the same machine cannot be used to drive it.
+  `HttpConfig.allowedOrigins` allows more origins.
+- **Sessions.** Session ids are random UUIDs, and every request after `initialize` must carry
+  one. Unknown ids get `404`. A session expires after `SessionConfig.timeout` without activity,
+  and the number of sessions is capped at `maxSessions`.
+- **Protocol version.** A request with an unsupported `MCP-Protocol-Version` header is refused
+  with `400`.
 
 ## Adding authentication and CORS
 
-Take the raw routes and wrap them. A bearer-token check and a CORS policy:
+Take the plain routes and wrap them. This example adds a bearer-token check and a CORS policy:
 
 ```scala
 import cats.data.{Kleisli, OptionT}
@@ -27,28 +28,31 @@ import org.http4s.server.middleware.CORS
 import org.http4s.ember.server.EmberServerBuilder
 import mcp4s.server.transport.HttpConfig
 
-def validToken(token: String): IO[Boolean] = ???   // JWT validation, a lookup, …
+def validToken(token: String): IO[Boolean] = ??? // JWT validation, a lookup, …
+
+def bearerToken(req: Request[IO]): Option[String] =
+  req.headers.get[Authorization].collect {
+    case Authorization(Credentials.Token(AuthScheme.Bearer, token)) => token
+  }
 
 val authUser: Kleisli[OptionT[IO, *], Request[IO], String] = Kleisli { req =>
-  OptionT(
-    req.headers.get[Authorization].collect {
-      case Authorization(Credentials.Token(AuthScheme.Bearer, token)) => token
-    } match
-      case Some(token) => validToken(token).map(ok => Option.when(ok)(token))
-      case None        => IO.pure(None)
-  )
+  OptionT(bearerToken(req) match
+    case Some(token) => validToken(token).map(ok => Option.when(ok)(token))
+    case None        => IO.pure(None))
 }
 
 val bearerAuth: AuthMiddleware[IO, String] = AuthMiddleware(authUser)
 
+val cors = CORS.policy.withAllowOriginAll.withAllowCredentials(false)
+
 server.http(HttpConfig()).routes.flatMap: mcpRoutes =>
-  val authed   = bearerAuth(AuthedRoutes(ctx => mcpRoutes.run(ctx.req)))
-  val withCors = CORS.policy.withAllowOriginAll.withAllowCredentials(false).apply(authed)
-  EmberServerBuilder.default[IO].withHttpApp(Router("/" -> withCors).orNotFound).build
+  val authed = bearerAuth(AuthedRoutes(ctx => mcpRoutes.run(ctx.req)))
+  val app    = Router("/" -> cors(authed)).orNotFound
+  EmberServerBuilder.default[IO].withHttpApp(app).build
 ```
 
 On the client, `HttpTransportConfig(auth = Some(McpAuth.Bearer("…")))` sends the matching
-header; `McpAuth.TokenProvider(io)` fetches a fresh token before each request. The same `McpAuth`
-authenticates WebSocket upgrades.
+header, and `McpAuth.TokenProvider(io)` fetches a fresh token before each request. The same
+`McpAuth` setting also authenticates WebSocket upgrade requests.
 
-Rate limiting, request logging and metrics are more http4s middleware applied the same way.
+Rate limiting, request logging and metrics are further http4s middleware, applied the same way.
