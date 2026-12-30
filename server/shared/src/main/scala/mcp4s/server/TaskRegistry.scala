@@ -22,7 +22,7 @@ import cats.syntax.all.*
 import io.circe.Json
 import mcp4s.protocol.*
 
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.*
 
 /** The session's task table (SEP-1686): runs task-augmented requests in background fibers, tracks
   * their lifecycle, retains settled outcomes for their TTL, and answers `tasks/get`,
@@ -70,11 +70,12 @@ final private[server] class TaskRegistry[F[_]](
   /** The task's current state; `InvalidParams` for unknown (or expired) ids. */
   def get(id: String): F[Task] = entry(id).map(_.task)
 
-  /** The task's outcome, awaited until it settles; the task's error if it failed or was cancelled.
+  /** The task's outcome, awaited until it settles or its TTL runs out; the task's error if it
+    * failed, was cancelled or expired.
     */
   def result(id: String): F[Json] =
     entry(id)
-      .flatMap(_.outcome.get)
+      .flatMap(awaitOutcome)
       .flatMap:
         case Right(json) => json.pure[F]
         case Left(err)   => McpError.fromJsonRpcError(err).raiseError[F, Json]
@@ -111,6 +112,16 @@ final private[server] class TaskRegistry[F[_]](
           e.outcome.complete(Left(JsonRpcError.internalError("Session closed"))).void
       })
 
+  /** Nothing else may touch the table before the TTL runs out, so the waiter expires the task. */
+  private def awaitOutcome(e: Entry[F]): F[Either[JsonRpcError, Json]] =
+    e.task.ttl match
+      case None      => e.outcome.get
+      case Some(ttl) =>
+        F.realTime.flatMap { now =>
+          val left = (e.createdAtMillis + ttl - now.toMillis + 1).max(0L).millis
+          e.outcome.get.timeoutTo(left, F.realTime.flatMap(pruneExpired) *> e.outcome.get)
+        }
+
   private def entry(id: String): F[Entry[F]] =
     F.realTime.flatMap(pruneExpired) *> tasks.get
       .map(_.get(id))
@@ -145,6 +156,8 @@ final private[server] class TaskRegistry[F[_]](
       }
     }
 
+  /** Drop tasks past their TTL, stopping the ones still running and failing whoever waits on them.
+    */
   private def pruneExpired(now: FiniteDuration): F[Unit] =
     tasks
       .modify { current =>
@@ -153,7 +166,10 @@ final private[server] class TaskRegistry[F[_]](
         }
         (live, expired.values.toList)
       }
-      .flatMap(_.traverse_(_.fiber.traverse_(_.cancel)))
+      .flatMap(_.traverse_ { e =>
+        e.outcome.complete(Left(JsonRpcError.internalError("Task expired"))) *>
+          e.fiber.traverse_(_.cancel)
+      })
 
 private[server] object TaskRegistry:
 
