@@ -46,19 +46,22 @@ private[server] object ChangeStreams:
       }
 
   /** `source`, started again after a pause whenever it fails: one failed poll must not end the
-    * notifications for good. The pause doubles up to a minute while nothing arrives in between.
+    * notifications for good. The pause doubles, up to a minute, while `source` fails sooner than
+    * that after a start.
     */
   def retrying[F[_], A](what: String, source: Stream[F, A])(using F: Async[F]): Stream[F, A] =
-    Stream.eval(Ref.of[F, FiniteDuration](FirstRetry)).flatMap { pause =>
-      def go: Stream[F, A] =
-        source.evalTap(_ => pause.set(FirstRetry)).handleErrorWith { err =>
-          Stream.exec(
-            pause.getAndUpdate(p => (p * 2).min(MaxRetry)).flatMap { p =>
-              F.delay(
-                System.err.println(s"[MCP] the server's $what failed, retrying in $p: $err")
-              ) *> F.sleep(p)
+    def go(pause: FiniteDuration): Stream[F, A] =
+      Stream.eval(F.monotonic).flatMap { started =>
+        source.handleErrorWith { err =>
+          Stream
+            .eval(F.monotonic.map(now => if now - started > MaxRetry then FirstRetry else pause))
+            .flatMap { p =>
+              Stream.exec(
+                F.delay(
+                  System.err.println(s"[MCP] the server's $what failed, retrying in $p: $err")
+                ) *> F.sleep(p)
+              ) ++ go((p * 2).min(MaxRetry))
             }
-          ) ++ go
         }
-      go
-    }
+      }
+    go(FirstRetry)
