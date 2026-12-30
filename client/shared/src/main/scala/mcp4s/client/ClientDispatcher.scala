@@ -53,10 +53,7 @@ object ClientDispatcher:
       handleMethod(req.method, req.params.getOrElse(Json.obj()))
         .map(result => JsonRpcResponse(req.id, result))
         .handleError { err =>
-          val rpcError = err match
-            case e: McpError => McpError.toJsonRpcError(e)
-            case e           => JsonRpcError.internalError(e.getMessage)
-          JsonRpcErrorResponse(req.id, rpcError)
+          JsonRpcErrorResponse(req.id, McpError.answerFor(err))
         }
 
     private def handleNotification(notif: JsonRpcNotification): F[Unit] =

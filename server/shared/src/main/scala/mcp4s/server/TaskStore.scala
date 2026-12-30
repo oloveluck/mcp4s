@@ -69,7 +69,7 @@ final private[server] class TaskStore[F[_]] private (
   def settle(id: String, outcome: Either[Throwable, Json]): F[Unit] =
     val status = outcome match
       case Right(result) => Status.Completed(result)
-      case Left(err)     => Status.Failed(errorOf(err))
+      case Left(err)     => Status.Failed(McpError.answerFor(err))
     now.flatMap { at =>
       tasks.update(current =>
         current.get(id) match
@@ -229,10 +229,6 @@ private[server] object TaskStore:
     else Iterator.from(2).map(n => s"$key~$n").find(k => !taken.contains(k)).get
 
   private def unknown(id: String): McpError = McpError.InvalidParams(s"Unknown task: $id")
-
-  private def errorOf(err: Throwable): JsonRpcError = err match
-    case e: McpError => McpError.toJsonRpcError(e)
-    case e           => JsonRpcError.internalError(Option(e.getMessage).getOrElse(e.toString))
 
 /** Whether an answer has the shape its input request's result type requires. */
 private[server] object Answers:

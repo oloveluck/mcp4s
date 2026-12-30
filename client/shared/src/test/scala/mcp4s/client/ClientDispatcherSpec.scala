@@ -264,3 +264,21 @@ class ClientDispatcherSpec extends CatsEffectSuite:
       response <- dispatcher.dispatch(resp)
     yield assertEquals(response, None)
   }
+
+  test("a handler exception without a message still produces a readable error") {
+    val client = McpClient.from[IO](
+      ClientInfo("test-client", "1.0.0"),
+      sampling = Some(Samplings[IO](_ => IO.raiseError(new RuntimeException())))
+    )
+    val params = CreateMessageParams(
+      List(SamplingMessage(Role.User, SamplingTextContent("Hi"))),
+      maxTokens = 10
+    )
+    for
+      d        <- ClientDispatcher[IO](client)
+      response <- d.dispatch(
+        JsonRpcRequest(RequestId.NumberId(1), McpMethod.SamplingCreateMessage, Some(params.asJson))
+      )
+      wire = response.map(_.asJson.noSpaces).getOrElse("")
+    yield assert(wire.contains("java.lang.RuntimeException"), wire)
+  }

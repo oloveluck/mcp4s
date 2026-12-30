@@ -131,6 +131,19 @@ object McpError:
       case JsonRpcErrorCode.RequestCancelled => RequestCancelled(requestId)
       case _                                 => InternalError(detail)
 
+  /** The JSON-RPC error answering a request that failed with `err`: the typed error for an
+    * [[McpError]], an internal error for anything else.
+    */
+  private[mcp4s] def answerFor(err: Throwable): JsonRpcError = err match
+    case e: McpError => toJsonRpcError(e)
+    case e           => JsonRpcError.internalError(describe(e))
+
+  /** The exception's message, or its class name when it has none. Many exceptions carry a `null`
+    * message, which cannot be written as a JSON string.
+    */
+  private[mcp4s] def describe(err: Throwable): String =
+    Option(err.getMessage).getOrElse(err.toString)
+
   def toJsonRpcError(err: McpError): JsonRpcError = err match
     // Unknown tools are invalid params (spec: tools#error-handling), not an unknown method.
     case ToolNotFound(_)       => JsonRpcError.invalidParams(err.message)
