@@ -17,7 +17,7 @@
 package mcp4s.server
 
 import cats.effect.{Async, Deferred, Ref, Resource}
-import cats.effect.std.{Queue, SecureRandom, Supervisor}
+import cats.effect.std.{SecureRandom, Supervisor}
 import cats.effect.syntax.spawn.*
 import cats.syntax.all.*
 import fs2.Stream
@@ -435,26 +435,8 @@ final class StatelessHandler[F[_]] private (
     // Subscribe before acknowledging: a client may change a list as soon as it sees the
     // acknowledgement, and that change must reach this stream.
     Stream.resource(changes.subscribeAwait(ListenBuffer)).flatMap { subscription =>
-      coalesce(ack, subscription.map(forward).unNone)
+      ChangeStreams.coalesce(Some(ack), subscription.map(forward).unNone)
     }
-
-  /** `first`, then the notifications of `source`, without ever making `source` wait: one that is
-    * still unread when it comes again is delivered once. They only say what to read again, so
-    * nothing is lost, and what is held for a client that has stopped reading stays small.
-    */
-  private def coalesce(
-      first: JsonRpcMessage,
-      source: Stream[F, JsonRpcMessage]
-  ): Stream[F, JsonRpcMessage] =
-    Stream
-      .eval((Ref.of[F, Set[JsonRpcMessage]](Set.empty), Queue.bounded[F, Unit](1)).tupled)
-      .flatMap { (unread, ready) =>
-        val rest = Stream
-          .repeatEval(ready.take *> unread.getAndSet(Set.empty))
-          .flatMap(Stream.iterable)
-        (Stream.emit(first) ++ rest)
-          .concurrently(source.evalMap(n => unread.update(_ + n) *> ready.tryOffer(()).void))
-      }
 
 object StatelessHandler:
 
@@ -512,9 +494,10 @@ object StatelessHandler:
       tasks      <- Resource.make(
         TaskStore[F](config.taskTtl, config.taskPollInterval, config.maxTasks)
       )(_.close)
-      _ <- server.listChanges
+      _ <- ChangeStreams
+        .retrying("listChanges", server.listChanges)
         .map(Left(_))
-        .merge(server.resourceChanges.map(Right(_)))
+        .merge(ChangeStreams.retrying("resourceChanges", server.resourceChanges).map(Right(_)))
         .evalMap(changes.publish1)
         .compile
         .drain
