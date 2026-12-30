@@ -4,6 +4,11 @@
 
 ### Added
 
+- `ctx.progress` takes an optional message for the user.
+- `ToolResult`, `ResourceContent`, `ResourceLinkContent` and `ResourceContentRef` have a `_meta`,
+  and `ResourceContentRef` has a `blob` for embedded binary files.
+- `SamplingContents` holds several blocks in one sampling message, and `content.blocks` lists the
+  blocks of any message.
 - `WebSocketConfig.allowedOrigins`: origins whose web pages may connect.
 - `HttpConfig.allowedHosts`: host names the server answers to besides localhost.
 - `shutdownTimeout` in `HttpConfig`, `WebSocketConfig` and `StdioConfig`: how long running requests
@@ -17,6 +22,11 @@
 
 ### Changed
 
+- `ToolChoice` is `Auto`, `Required` or `None`, as in the spec. `ToolChoice.Specific` never existed
+  in MCP and is gone.
+- `ElicitationCompleteParams` has only the `elicitationId`, which is all the spec sends.
+- Progress is reported only to clients that ask for it with a `progressToken`. Session clients that
+  did not ask were sent progress under the id of their request.
 - **Tool arguments that do not fit the schema are answered with an `isError` result**, as the spec
   asks since 2025-11-25, so that the model can correct them. It used to be the protocol error
   `-32602`. On the client, `callTool` returns that result and typed calls raise
@@ -58,6 +68,17 @@
 
 ### Fixed
 
+- **`listPrompts` failed on servers that leave out a prompt's `arguments` or an argument's
+  `required`**, which the spec allows.
+- **`listTools` failed when one tool's schema used an unusual form**, such as
+  `"type": ["string", "null"]`, an `enum` of numbers or `true` as a schema. All of them are now read
+  and passed on unchanged.
+- Binary files embedded in tool results and prompts lost their content.
+- Sampling messages with several blocks were refused, and `toolChoice` was sent and read in a form
+  no other implementation understands.
+- The announcement that a URL elicitation is finished was ignored, and URL elicitations of other
+  2026-07-28 servers were refused.
+- Error responses without an `id` are read as errors.
 - **A `Schema.bijection` that throws, such as `UUID.fromString`, turned a wrong argument into an
   internal error.** It is now refused like any other wrong argument.
 - `null` for an argument with a default is taken as the default. Models often send it for what they
