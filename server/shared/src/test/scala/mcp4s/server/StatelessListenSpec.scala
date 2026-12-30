@@ -95,3 +95,47 @@ class StatelessListenSpec extends CatsEffectSuite:
       }
     }
   }
+
+  test("a client that stops reading does not hold up the others, and catches up later") {
+    (Topic[IO, ListChange], Deferred[IO, Unit], Deferred[IO, Unit]).tupled.flatMap {
+      (changes, live, resume) =>
+        def subscribe(handler: StatelessHandler[IO]): IO[Stream[IO, String]] =
+          handler.handle(listen, _ => IO.unit).flatMap {
+            case Outcome.Listen(_, messages) =>
+              IO.pure(messages.collect { case n: JsonRpcNotification => n.method })
+            case other => IO.raiseError(new Exception(s"expected a listen stream, got $other"))
+          }
+        StatelessHandler[IO](server(changes, live)).use { handler =>
+          for
+            _       <- live.get
+            stalled <- subscribe(handler)
+            open    <- Deferred[IO, Unit]
+            late    <- stalled
+              .evalTap(_ => open.complete(()) *> resume.get)
+              .take(2)
+              .compile
+              .toList
+              .start
+            _ <- open.get
+            _ <- changes.publish1(ListChange.Tools).replicateA_(2000).timeout(5.seconds)
+            // A change made now still reaches a client that is reading.
+            reading <- subscribe(handler)
+            _       <- reading
+              .evalTap(m =>
+                IO.whenA(m == McpMethod.SubscriptionsAcknowledged)(
+                  changes.publish1(ListChange.Tools).void
+                )
+              )
+              .take(2)
+              .compile
+              .drain
+              .timeout(5.seconds)
+            _       <- resume.complete(())
+            methods <- late.joinWithNever.timeout(5.seconds)
+          yield assertEquals(
+            methods,
+            List(McpMethod.SubscriptionsAcknowledged, ListChange.Tools.notificationMethod)
+          )
+        }
+    }
+  }

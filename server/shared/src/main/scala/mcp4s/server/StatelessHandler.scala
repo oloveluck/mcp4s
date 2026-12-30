@@ -17,7 +17,7 @@
 package mcp4s.server
 
 import cats.effect.{Async, Deferred, Ref, Resource}
-import cats.effect.std.{SecureRandom, Supervisor}
+import cats.effect.std.{Queue, SecureRandom, Supervisor}
 import cats.effect.syntax.spawn.*
 import cats.syntax.all.*
 import fs2.Stream
@@ -357,8 +357,9 @@ final class StatelessHandler[F[_]] private (
         server.taskStart(name) match
           case TaskStart.Immediate =>
             for
-              task <- tasks.create
+              // Validates the request, so it goes first: a refused call must not leave a task.
               r    <- round(request, meta, emit, name, args, F.unit)
+              task <- tasks.create
               _    <- r.ctx.becomeTask(task.taskId)
               _    <- runAsTask(r.ctx, run, _ => F.unit)
             yield created(task)
@@ -434,8 +435,26 @@ final class StatelessHandler[F[_]] private (
     // Subscribe before acknowledging: a client may change a list as soon as it sees the
     // acknowledgement, and that change must reach this stream.
     Stream.resource(changes.subscribeAwait(ListenBuffer)).flatMap { subscription =>
-      Stream.emit(ack) ++ subscription.map(forward).unNone
+      coalesce(ack, subscription.map(forward).unNone)
     }
+
+  /** `first`, then the notifications of `source`, without ever making `source` wait: one that is
+    * still unread when it comes again is delivered once. They only say what to read again, so
+    * nothing is lost, and what is held for a client that has stopped reading stays small.
+    */
+  private def coalesce(
+      first: JsonRpcMessage,
+      source: Stream[F, JsonRpcMessage]
+  ): Stream[F, JsonRpcMessage] =
+    Stream
+      .eval((Ref.of[F, Set[JsonRpcMessage]](Set.empty), Queue.bounded[F, Unit](1)).tupled)
+      .flatMap { (unread, ready) =>
+        val rest = Stream
+          .repeatEval(ready.take *> unread.getAndSet(Set.empty))
+          .flatMap(Stream.iterable)
+        (Stream.emit(first) ++ rest)
+          .concurrently(source.evalMap(n => unread.update(_ + n) *> ready.tryOffer(()).void))
+      }
 
 object StatelessHandler:
 
@@ -474,7 +493,7 @@ object StatelessHandler:
       finish: Either[Throwable, Json] => F[Json]
   )
 
-  /** Changes buffered per listen stream before a slow reader holds up the others. */
+  /** Changes buffered per listen stream until it takes them. */
   private val ListenBuffer = 256
 
   /** A handler for `server`. While the resource is open, the handler follows the server's list and
