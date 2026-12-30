@@ -32,7 +32,8 @@ import scala.concurrent.duration.FiniteDuration
   * everything still in flight when the connection drops. This captures that pattern once.
   */
 final class RequestCorrelator[F[_]] private (
-    pending: Ref[F, Map[RequestId, Deferred[F, Either[JsonRpcError, Json]]]],
+    // `Left` once closed: the error every later request fails with.
+    pending: Ref[F, Either[JsonRpcError, Map[RequestId, Deferred[F, Either[JsonRpcError, Json]]]]],
     counter: Ref[F, Long]
 )(using F: Temporal[F]):
 
@@ -41,28 +42,35 @@ final class RequestCorrelator[F[_]] private (
     counter.updateAndGet(_ + 1).map(RequestId.NumberId(_))
 
   /** Number of requests currently awaiting a response. */
-  def inFlightCount: F[Int] = pending.get.map(_.size)
+  def inFlightCount: F[Int] = pending.get.map(_.fold(_ => 0, _.size))
 
   /** Complete a pending request with a successful result. No-op if the id is unknown. */
-  def complete(id: RequestId, result: Json): F[Unit] =
-    pending.flatModify: map =>
-      map.get(id) match
-        case Some(deferred) => (map - id, deferred.complete(Right(result)).void)
-        case None           => (map, F.unit)
+  def complete(id: RequestId, result: Json): F[Unit] = settle(id, Right(result))
 
   /** Complete a pending request with an error. No-op if the id is unknown. */
-  def fail(id: RequestId, error: JsonRpcError): F[Unit] =
-    pending.flatModify: map =>
-      map.get(id) match
-        case Some(deferred) => (map - id, deferred.complete(Left(error)).void)
-        case None           => (map, F.unit)
+  def fail(id: RequestId, error: JsonRpcError): F[Unit] = settle(id, Left(error))
+
+  private def settle(id: RequestId, outcome: Either[JsonRpcError, Json]): F[Unit] =
+    pending.flatModify: state =>
+      state.toOption.flatMap(_.get(id)) match
+        case Some(deferred) => (state.map(_ - id), deferred.complete(outcome).void)
+        case None           => (state, F.unit)
 
   /** Fail every in-flight request with `error` and clear the registry (e.g. on disconnect). */
   def cancelAll(error: JsonRpcError): F[Unit] =
-    pending
-      .getAndSet(Map.empty)
-      .flatMap: inflight =>
-        inflight.values.toList.traverse_(_.complete(Left(error)).attempt.void)
+    pending.modify(state => (state.as(Map.empty), state)).flatMap(failAll(_, error))
+
+  /** Like [[cancelAll]], and every later request fails with `error` at once: the connection is
+    * gone, so no response can arrive.
+    */
+  def close(error: JsonRpcError): F[Unit] =
+    pending.getAndSet(Left(error)).flatMap(failAll(_, error))
+
+  private def failAll(
+      state: Either[JsonRpcError, Map[RequestId, Deferred[F, Either[JsonRpcError, Json]]]],
+      error: JsonRpcError
+  ): F[Unit] =
+    state.traverse_(_.values.toList.traverse_(_.complete(Left(error)).void))
 
   /** Register `id`, run `send`, and await the correlated response, always deregistering when done.
     *
@@ -88,13 +96,19 @@ final class RequestCorrelator[F[_]] private (
     }(_ => remove(id))
 
   private def register(id: RequestId): F[Deferred[F, Either[JsonRpcError, Json]]] =
-    Deferred[F, Either[JsonRpcError, Json]].flatTap(d => pending.update(_ + (id -> d)))
+    Deferred[F, Either[JsonRpcError, Json]].flatTap: deferred =>
+      pending.flatModify:
+        case Right(map)           => (Right(map + (id -> deferred)), F.unit)
+        case closed @ Left(error) => (closed, F.raiseError(McpError.fromJsonRpcError(error, id)))
 
-  private def remove(id: RequestId): F[Unit] = pending.update(_ - id)
+  private def remove(id: RequestId): F[Unit] = pending.update(_.map(_ - id))
 
 object RequestCorrelator:
   def apply[F[_]: Temporal]: F[RequestCorrelator[F]] =
     for
-      pending <- Ref.of[F, Map[RequestId, Deferred[F, Either[JsonRpcError, Json]]]](Map.empty)
+      pending <- Ref
+        .of[F, Either[JsonRpcError, Map[RequestId, Deferred[F, Either[JsonRpcError, Json]]]]](
+          Right(Map.empty)
+        )
       counter <- Ref.of[F, Long](0L)
     yield new RequestCorrelator(pending, counter)

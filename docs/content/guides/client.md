@@ -100,6 +100,11 @@ Progress goes to a callback per call, as shown above. Everything else the server
 request arrives at the notification handler as a `ServerNotification`: resource updates, list
 changes, log messages and task status.
 
+Notifications are handled one at a time, in the order they arrive. The handler may use the
+connection, for example to list the tools again after a change. A call's result does not wait for
+the handler, so a log message sent during a call can be handled just after the call returns. If
+the handler fails, the error is printed to stderr and the connection carries on.
+
 A stateless connection has no session for the server to push on. Instead, open
 `conn.listen(filter)` for the changes you want; the stream delivers them for as long as you
 consume it.
