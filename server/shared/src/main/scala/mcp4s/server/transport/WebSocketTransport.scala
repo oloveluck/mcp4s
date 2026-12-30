@@ -50,7 +50,9 @@ final case class WebSocketConfig(
     requestTimeout: FiniteDuration = 5.minutes,
     stateless: StatelessConfig = StatelessConfig.default,
     /** Origins whose web pages may connect, besides localhost ones on a localhost binding. */
-    allowedOrigins: Set[String] = Set.empty
+    allowedOrigins: Set[String] = Set.empty,
+    /** How long [[WebSocketTransport.serve]] lets running requests finish when it stops. */
+    shutdownTimeout: FiniteDuration = 30.seconds
 )
 
 object WebSocketConfig:
@@ -75,7 +77,9 @@ object WebSocketTransport:
   /** Return the raw MCP WebSocket `HttpRoutes` without any middleware wrapping.
     *
     * Use this to embed MCP WebSocket routes in an existing http4s application and compose standard
-    * http4s middleware (CORS, auth, etc.) yourself.
+    * http4s middleware (CORS, auth, etc.) yourself. On shutdown Ember waits for every open socket,
+    * for its own `shutdownTimeout` (30 seconds by default); [[serve]] waits for running requests
+    * only.
     *
     * @param server
     *   The MCP server to serve
@@ -89,6 +93,14 @@ object WebSocketTransport:
       wsb: WebSocketBuilder2[F],
       config: WebSocketConfig = WebSocketConfig.default
   )(using Tracer[F]): HttpRoutes[F] =
+    routes(server, wsb, config, None)
+
+  private def routes[F[_]: Async](
+      server: Server[F],
+      wsb: WebSocketBuilder2[F],
+      config: WebSocketConfig,
+      shutdown: Option[GracefulShutdown[F]]
+  )(using Tracer[F]): HttpRoutes[F] =
     val dsl = new Http4sDsl[F] {}
     import dsl.*
 
@@ -98,13 +110,16 @@ object WebSocketTransport:
         Forbidden("Invalid Origin header")
 
       case GET -> Root / config.path =>
-        createWebSocket(server, wsb, summon[Tracer[F]], config)
+        createWebSocket(server, wsb, summon[Tracer[F]], config, shutdown)
 
       case GET -> Root / "health" =>
         Ok(Json.obj("status" -> Json.fromString("ok")))
     }
 
   /** Start a WebSocket server for the given MCP server.
+    *
+    * When released it lets running requests finish for up to `config.shutdownTimeout`, and closes
+    * all sockets.
     *
     * @param server
     *   The MCP server to serve
@@ -115,18 +130,26 @@ object WebSocketTransport:
       server: Server[F],
       config: WebSocketConfig = WebSocketConfig.default
   )(using Tracer[F]): CatsResource[F, Http4sServer] =
-    EmberServerBuilder
-      .default[F]
-      .withHost(config.host)
-      .withPort(config.port)
-      .withHttpWebSocketApp(wsb => Router("/" -> routes(server, wsb, config)).orNotFound)
-      .build
+    for
+      shutdown   <- CatsResource.eval(GracefulShutdown[F])
+      httpServer <- EmberServerBuilder
+        .default[F]
+        .withHost(config.host)
+        .withPort(config.port)
+        .withHttpWebSocketApp(wsb =>
+          Router("/" -> routes(server, wsb, config, Some(shutdown))).orNotFound
+        )
+        .withShutdownTimeout(GracefulShutdown.FlushTimeout)
+        .build
+      _ <- CatsResource.onFinalize(shutdown.awaitIdle(config.shutdownTimeout) *> shutdown.close)
+    yield httpServer
 
   private def createWebSocket[F[_]: Async](
       server: Server[F],
       wsb: WebSocketBuilder2[F],
       tracer: Tracer[F],
-      config: WebSocketConfig
+      config: WebSocketConfig,
+      shutdown: Option[GracefulShutdown[F]]
   ): F[Response[F]] =
     for
       // Outgoing frames (bounded, with backpressure). Every server-to-client message — responses,
@@ -158,13 +181,22 @@ object WebSocketTransport:
                 case WebSocketFrame.Text(text, _) =>
                   tracer
                     .span("ws.message.receive")
-                    .surround(handleText(session, modern, text, send, supervisor))
+                    .surround(handleText(session, modern, text, send, supervisor, shutdown))
                 case WebSocketFrame.Ping(data) => outQueue.offer(WebSocketFrame.Pong(data))
                 case _                         => Async[F].unit
               }
             }
 
-        wsb.build(Stream.fromQueueUnterminated(outQueue), receive)
+        // The end of the server goes through the queue, behind the replies already in it.
+        val closing  = WebSocketFrame.Close(1001).liftTo[F].flatMap(outQueue.offer)
+        val outgoing = Stream
+          .fromQueueUnterminated(outQueue)
+          .takeWhile {
+            case WebSocketFrame.Close(_) => false
+            case _                       => true
+          }
+          .concurrently(Stream.exec(shutdown.traverse_(_.closed *> closing)))
+        wsb.build(outgoing, receive)
     yield response
 
   private def handleText[F[_]: Async](
@@ -172,13 +204,17 @@ object WebSocketTransport:
       modern: ModernRouter[F],
       text: String,
       send: JsonRpcMessage => F[Unit],
-      supervisor: Supervisor[F]
+      supervisor: Supervisor[F],
+      shutdown: Option[GracefulShutdown[F]]
   ): F[Unit] =
     decode[JsonRpcMessage](text) match
       case Right(message) =>
         val legacy = session.handle(message).flatMap(_.traverse_(send))
-        supervisor
-          .supervise(modern.route(message, send).flatMap(_.fold(legacy)(Async[F].pure)))
-          .void
+        val run    = modern.route(message, send).flatMap(_.fold(legacy)(Async[F].pure))
+        // A subscription runs until the socket closes, so a shutdown cannot wait for it.
+        val tracked = message match
+          case JsonRpcRequest(_, McpMethod.SubscriptionsListen, _) => run
+          case _ => shutdown.fold(run)(_.track.surround(run))
+        supervisor.supervise(tracked).void
       case Left(err) =>
         send(JsonRpcErrorResponse(RequestId.NullId, JsonRpcError.parseError(err.getMessage)))
