@@ -368,6 +368,20 @@ class CodecsSpec extends FunSuite:
     assertEquals(content, Right(AudioContent("wav", "audio/wav")))
   }
 
+  test("an embedded file and all metadata survive a round trip") {
+    val json = io.circe.parser
+      .parse("""{
+        "content": [
+          {"type": "resource", "resource": {"uri": "file:///a.png", "blob": "AQI=", "_meta": {"r": 1}}},
+          {"type": "resource_link", "uri": "file:///b", "name": "b", "_meta": {"l": 1}}
+        ],
+        "_meta": {"m": 1}
+      }""")
+      .toOption
+      .get
+    assertEquals(json.as[ToolResult].map(_.asJson), Right(json))
+  }
+
   test("ResourceLinkContent roundtrip") {
     val content: Content = ResourceLinkContent(
       uri = "file:///doc.txt",

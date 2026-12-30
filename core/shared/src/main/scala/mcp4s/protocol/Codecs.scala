@@ -348,7 +348,9 @@ object Codecs:
       "resource" -> objWithoutNulls(
         "uri"      -> Json.fromString(rc.uri),
         "mimeType" -> rc.mimeType.fold(Json.Null)(Json.fromString),
-        "text"     -> rc.text.fold(Json.Null)(Json.fromString)
+        "text"     -> rc.text.fold(Json.Null)(Json.fromString),
+        "blob"     -> rc.blob.fold(Json.Null)(Json.fromString),
+        "_meta"    -> rc.resourceMeta.asJson
       ),
       "annotations" -> rc.annotations.asJson,
       "_meta"       -> rc._meta.asJson
@@ -364,7 +366,8 @@ object Codecs:
       "mimeType"    -> rl.mimeType.asJson,
       "annotations" -> rl.annotations.asJson,
       "size"        -> rl.size.asJson,
-      "icons"       -> rl.icons.asJson
+      "icons"       -> rl.icons.asJson,
+      "_meta"       -> rl._meta.asJson
     )
 
   given Encoder[Content] = Encoder.instance:
@@ -407,9 +410,11 @@ object Codecs:
             uri         <- res.get[String]("uri")
             mime        <- res.get[Option[String]]("mimeType")
             text        <- res.get[Option[String]]("text")
+            blob        <- res.get[Option[String]]("blob")
+            resMeta     <- res.get[Option[Json]]("_meta")
             annotations <- cursor.get[Option[Annotations]]("annotations")
             meta        <- cursor.get[Option[Json]]("_meta")
-          yield ResourceContentRef(uri, mime, text, annotations, meta)
+          yield ResourceContentRef(uri, mime, text, annotations, meta, blob, resMeta)
 
         case "resource_link" =>
           for
@@ -421,6 +426,7 @@ object Codecs:
             annotations <- cursor.get[Option[Annotations]]("annotations")
             size        <- cursor.get[Option[Long]]("size")
             icons       <- cursor.get[Option[List[Icon]]]("icons")
+            meta        <- cursor.get[Option[Json]]("_meta")
           yield ResourceLinkContent(
             uri,
             name,
@@ -429,7 +435,8 @@ object Codecs:
             mimeType,
             annotations,
             size,
-            icons
+            icons,
+            meta
           )
 
         case other =>

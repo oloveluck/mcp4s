@@ -184,7 +184,9 @@ class PropertySpec extends ScalaCheckSuite:
     text        <- Gen.option(Gen.alphaNumStr)
     annotations <- Gen.option(genAnnotations)
     meta        <- Gen.option(genJsonObject)
-  yield ResourceContentRef(uri, mimeType, text, annotations, meta)
+    blob        <- Gen.option(Gen.alphaNumStr)
+    resMeta     <- Gen.option(genJsonObject)
+  yield ResourceContentRef(uri, mimeType, text, annotations, meta, blob, resMeta)
 
   given Arbitrary[ResourceContentRef] = Arbitrary(genResourceContentRef)
 
@@ -197,7 +199,8 @@ class PropertySpec extends ScalaCheckSuite:
     annotations <- Gen.option(genAnnotations)
     size        <- Gen.option(Gen.choose(0L, 1000000L))
     icons       <- Gen.option(Gen.listOfN(2, genIcon))
-  yield ResourceLinkContent(uri, name, title, description, mimeType, annotations, size, icons)
+    meta        <- Gen.option(genJsonObject)
+  yield ResourceLinkContent(uri, name, title, description, mimeType, annotations, size, icons, meta)
 
   given Arbitrary[ResourceLinkContent] = Arbitrary(genResourceLinkContent)
 
@@ -490,7 +493,8 @@ class PropertySpec extends ScalaCheckSuite:
     blob     <- Gen.option(
       Gen.alphaNumStr.map(s => java.util.Base64.getEncoder.encodeToString(s.getBytes))
     )
-  yield ResourceContent(uri, mimeType, text, blob)
+    meta <- Gen.option(genJsonObject)
+  yield ResourceContent(uri, mimeType, text, blob, meta)
 
   given Arbitrary[ResourceContent] = Arbitrary(genResourceContent)
 
@@ -581,7 +585,8 @@ class PropertySpec extends ScalaCheckSuite:
     progressToken <- genNonNullRequestId
     progress      <- Gen.choose(0.0, 100.0)
     total         <- Gen.option(Gen.choose(0.0, 100.0))
-  yield ProgressParams(progressToken, progress, total)
+    message       <- Gen.option(Gen.alphaNumStr)
+  yield ProgressParams(progressToken, progress, total, message)
 
   given Arbitrary[ProgressParams] = Arbitrary(genProgressParams)
 
@@ -652,7 +657,8 @@ class PropertySpec extends ScalaCheckSuite:
     content           <- Gen.listOfN(2, genContent)
     isError           <- Gen.oneOf(true, false)
     structuredContent <- Gen.option(genJsonObject)
-  yield ToolResult(content, Some(isError), structuredContent)
+    meta              <- Gen.option(genJsonObject)
+  yield ToolResult(content, Some(isError), structuredContent, meta)
 
   given Arbitrary[ToolResult] = Arbitrary(genToolResult)
 
