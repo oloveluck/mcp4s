@@ -330,3 +330,18 @@ class DispatcherFeaturesSpec extends CatsEffectSuite:
     assertEquals(Iso8601.format(1700000000123L), "2023-11-14T22:13:20.123Z")
     assertEquals(Iso8601.format(951782400000L), "2000-02-29T00:00:00.000Z")
   }
+
+  // === Malformed params ===
+
+  test("requests with missing or malformed params are answered with InvalidParams") {
+    initialized().flatMap { (d, _) =>
+      List(
+        McpMethod.ToolsCall       -> Json.obj(),
+        McpMethod.ResourcesRead   -> Json.obj("uri" -> 1.asJson),
+        McpMethod.PromptsGet      -> Json.obj(),
+        McpMethod.LoggingSetLevel -> Json.obj("level" -> "loud".asJson)
+      ).traverse_ { (method, params) =>
+        errorCode(d, method, params).map(assertEquals(_, JsonRpcErrorCode.InvalidParams, method))
+      }
+    }
+  }
