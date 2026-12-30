@@ -16,7 +16,7 @@
 
 package mcp4s.server
 
-import cats.effect.{Fiber, Ref, Temporal}
+import cats.effect.{Deferred, Fiber, Ref, Temporal}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import io.circe.*
@@ -197,8 +197,14 @@ object Dispatcher:
     private def runCancellable(req: JsonRpcRequest): F[JsonRpcMessage] =
       F.uncancelable: poll =>
         for
-          fiber   <- F.start(handleMethod(req.id, req.method, req.params.getOrElse(Json.obj())))
+          // The handler waits until it is registered, or a cancellation could miss it.
+          registered <- Deferred[F, Unit]
+          fiber      <- F.start(
+            registered.get *>
+              handleMethod(req.id, req.method, req.params.getOrElse(Json.obj()))
+          )
           _       <- inFlightRequests.update(_ + (req.id -> fiber))
+          _       <- registered.complete(())
           outcome <- poll(fiber.join)
             .onCancel(fiber.cancel)
             .guarantee(inFlightRequests.update(_ - req.id))

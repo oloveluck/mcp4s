@@ -16,7 +16,7 @@
 
 package mcp4s.server.transport
 
-import cats.effect.{Async, Fiber, Ref}
+import cats.effect.{Async, Deferred, Fiber, Ref}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import io.circe.Json
@@ -55,9 +55,15 @@ final private[transport] class ModernRouter[F[_]] private (
       case Outcome.Listen(_, notifications) => notifications.evalMap(send).compile.drain
     }
     F.uncancelable { poll =>
-      body.guarantee(running.update(_ - req.id)).start.flatMap { fiber =>
-        running.update(_.updated(req.id, fiber)) *> poll(fiber.join).void
-      }
+      for
+        // The handler waits until it is registered, or a cancellation could miss it, and one that
+        // finished first would stay registered.
+        registered <- Deferred[F, Unit]
+        fiber      <- (registered.get *> body).guarantee(running.update(_ - req.id)).start
+        _          <- running.update(_.updated(req.id, fiber))
+        _          <- registered.complete(())
+        _          <- poll(fiber.join)
+      yield ()
     }
 
   private def cancel(id: RequestId): F[Option[Unit]] =
