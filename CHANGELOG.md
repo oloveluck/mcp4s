@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 - Unreleased
+## 0.5.0 - 2026-12-29
 
 Tasks on MCP 2026-07-28: the server and client implement the `io.modelcontextprotocol/tasks`
 extension (SEP-2663), and every tasks scenario of the 2026-07-28 conformance suite passes.
