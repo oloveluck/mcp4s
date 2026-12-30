@@ -8,10 +8,18 @@
 - `HttpConfig.allowedHosts`: host names the server answers to besides localhost.
 - `shutdownTimeout` in `HttpConfig`, `WebSocketConfig` and `StdioConfig`: how long running requests
   may take to finish when a server stops.
+- `HttpConfig.maxRequestSize`: how large an HTTP request may be.
+- The HTTP client starts a new session when the server has lost the old one, for example in a
+  restart. It restores its subscriptions and log level and repeats the refused request. Every later
+  call used to fail.
 - `StdioTransportConfig.shutdownTimeout`: how long a server may take to end by itself.
 
 ### Changed
 
+- **HTTP requests of more than 4 MB are refused with `413`.** Raise `HttpConfig.maxRequestSize` if
+  your tools take larger arguments.
+- A server that has no session left answers `initialize` with `503` and the reason. It used to be an
+  empty `500`.
 - **WebSocket upgrades with a foreign `Origin` are refused with `403`** when the server is bound to
   localhost or `0.0.0.0` (the default). A browser app served from another host needs its origin in
   `WebSocketConfig.allowedOrigins`. Clients that are not browsers are not affected.
@@ -35,6 +43,11 @@
 
 ### Fixed
 
+- **A single large HTTP request could end a server** by using up its memory.
+- **A client call hung until its timeout, 5 minutes by default, when the server closed the HTTP
+  response early**, and a 2026-07-28 subscription stayed silent for good. Both now fail at once. On
+  session-based revisions, a response the server closed early on purpose is resumed after its last
+  event.
 - **A server on `0.0.0.0`, the default, answered `403` to every request for its own host name.** Set
   `HttpConfig.allowedHosts`; the error message now says so.
 - **Stopping a server took 30 seconds while any client was connected.** Idle connections no longer
