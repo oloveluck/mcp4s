@@ -252,26 +252,53 @@ class CodecsSpec extends FunSuite:
     assertEquals(json.as[ModelPreferences], Right(prefs))
   }
 
-  test("ToolChoice.Auto roundtrip") {
-    val choice: ToolChoice = ToolChoice.Auto
-    val json               = choice.asJson
-    assertEquals(json.hcursor.get[String]("type"), Right("auto"))
-    assertEquals(json.as[ToolChoice], Right(choice))
+  test("ToolChoice is a mode") {
+    for (choice, mode) <- List(
+        ToolChoice.Auto     -> "auto",
+        ToolChoice.Required -> "required",
+        ToolChoice.None     -> "none"
+      )
+    do
+      val json = Json.obj("mode" -> mode.asJson)
+      assertEquals(choice.asJson, json)
+      assertEquals(json.as[ToolChoice], Right(choice))
+    assertEquals(Json.obj().as[ToolChoice], Right(ToolChoice.Auto))
   }
 
-  test("ToolChoice.None roundtrip") {
-    val choice: ToolChoice = ToolChoice.None
-    val json               = choice.asJson
-    assertEquals(json.hcursor.get[String]("type"), Right("none"))
-    assertEquals(json.as[ToolChoice], Right(choice))
+  test("sampling content is one block or a list of them") {
+    val text = Json.obj("type" -> "text".asJson, "text" -> "a".asJson)
+    val use  = Json.obj(
+      "type"  -> "tool_use".asJson,
+      "id"    -> "1".asJson,
+      "name"  -> "t".asJson,
+      "input" -> Json.obj()
+    )
+    val several = Json.arr(text, use)
+    assertEquals(
+      several.as[SamplingContent].map(_.blocks),
+      Right(List(SamplingTextContent("a"), ToolUseContent("1", "t", Json.obj())))
+    )
+    assertEquals(several.as[SamplingContent].map(_.asJson), Right(several))
+    assertEquals(Json.arr(text).as[SamplingContent], Right(SamplingTextContent("a")))
   }
 
-  test("ToolChoice.Specific roundtrip") {
-    val choice: ToolChoice = ToolChoice.Specific("my_tool")
-    val json               = choice.asJson
-    assertEquals(json.hcursor.get[String]("type"), Right("tool"))
-    assertEquals(json.hcursor.get[String]("name"), Right("my_tool"))
-    assertEquals(json.as[ToolChoice], Right(choice))
+  test("a finished URL elicitation is announced by its id alone") {
+    val json = Json.obj("elicitationId" -> "e".asJson)
+    assertEquals(json.as[ElicitationCompleteParams], Right(ElicitationCompleteParams("e")))
+  }
+
+  test("a URL elicitation needs no id") {
+    val json =
+      Json.obj("mode" -> "url".asJson, "message" -> "m".asJson, "url" -> "https://a".asJson)
+    assertEquals(json.as[ElicitParams].map(_.asJson), Right(json))
+  }
+
+  test("an error response may lack an id") {
+    val json = parse("""{"jsonrpc":"2.0","error":{"code":-32700,"message":"no"}}""").toOption.get
+    assertEquals(
+      json.as[JsonRpcMessage],
+      Right(JsonRpcErrorResponse(RequestId.NullId, JsonRpcError(-32700, "no")))
+    )
   }
 
   test("CreateMessageParams roundtrip") {
@@ -475,8 +502,8 @@ class CodecsSpec extends FunSuite:
     assert(json.as[Role].isLeft)
   }
 
-  test("Unknown ToolChoice type returns error") {
-    val json = parse("""{"type":"invalid"}""").toOption.get
+  test("Unknown ToolChoice mode returns error") {
+    val json = parse("""{"mode":"invalid"}""").toOption.get
     assert(json.as[ToolChoice].isLeft)
   }
 

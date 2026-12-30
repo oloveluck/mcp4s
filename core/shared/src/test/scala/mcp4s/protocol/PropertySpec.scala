@@ -289,7 +289,7 @@ class PropertySpec extends ScalaCheckSuite:
   val genToolChoice: Gen[ToolChoice] = Gen.oneOf(
     Gen.const(ToolChoice.Auto),
     Gen.const(ToolChoice.None),
-    Gen.alphaNumStr.filter(_.nonEmpty).map(ToolChoice.Specific(_))
+    Gen.const(ToolChoice.Required)
   )
 
   given Arbitrary[ToolChoice] = Arbitrary(genToolChoice)
@@ -1024,24 +1024,6 @@ class PropertySpec extends ScalaCheckSuite:
       val json    = tc.asJson
       val decoded = json.as[ToolChoice]
       decoded == Right(tc)
-    }
-  }
-
-  property("ToolChoice.Auto has type auto") {
-    val json = (ToolChoice.Auto: ToolChoice).asJson
-    json.hcursor.get[String]("type") == Right("auto")
-  }
-
-  property("ToolChoice.None has type none") {
-    val json = (ToolChoice.None: ToolChoice).asJson
-    json.hcursor.get[String]("type") == Right("none")
-  }
-
-  property("ToolChoice.Specific has type tool") {
-    forAll(Gen.alphaStr.filter(_.nonEmpty)) { (name: String) =>
-      val json = (ToolChoice.Specific(name): ToolChoice).asJson
-      json.hcursor.get[String]("type") == Right("tool") &&
-      json.hcursor.get[String]("name") == Right(name)
     }
   }
 

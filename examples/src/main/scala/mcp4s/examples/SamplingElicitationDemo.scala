@@ -156,10 +156,7 @@ object DemoClient extends IOApp.Simple:
       case ElicitUrlParams(_, _, _) =>
         IO.pure(accept(Map("access_token" -> Json.fromString("mock_oauth_token"))))
     },
-    onComplete = params =>
-      IO.println(
-        s"[ElicitationComplete] ID: ${params.elicitationId}, Action: ${params.result.action}"
-      )
+    onComplete = params => IO.println(s"[ElicitationComplete] ID: ${params.elicitationId}")
   )
 
   // Composable roots
