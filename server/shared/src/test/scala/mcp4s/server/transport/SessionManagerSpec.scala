@@ -276,3 +276,17 @@ class SessionManagerSpec extends CatsEffectSuite:
       _ = assert(second.isRight)
     yield ()
   }
+
+  test("a session with an open stream does not expire") {
+    for
+      manager <- SessionManager[IO](testServer, SessionConfig(timeout = 50.millis))
+      session <- manager.create
+      kept    <- session.standaloneStream.use(_ => IO.sleep(150.millis) *> manager.pruneExpired)
+      justNow <- manager.pruneExpired
+      _       <- IO.sleep(150.millis)
+      later   <- manager.pruneExpired
+    yield
+      assertEquals(kept, 0, "expired while its stream was open")
+      assertEquals(justNow, 0, "the timeout starts when the stream closes")
+      assertEquals(later, 1)
+  }

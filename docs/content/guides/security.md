@@ -10,8 +10,8 @@ protections the spec requires.
   local, with `403`. A web page in a browser on the same machine cannot be used to drive it.
   `HttpConfig.allowedOrigins` allows more origins.
 - **Sessions.** Session ids are random UUIDs, and every request after `initialize` must carry
-  one. Unknown ids get `404`. A session expires after `SessionConfig.timeout` without activity,
-  and the number of sessions is capped at `maxSessions`.
+  one. Unknown ids get `404`. A session expires after `SessionConfig.timeout` without a
+  request or an open stream, and the number of sessions is capped at `maxSessions`.
 - **Protocol version.** A request with an unsupported `MCP-Protocol-Version` header is refused
   with `400`.
 
