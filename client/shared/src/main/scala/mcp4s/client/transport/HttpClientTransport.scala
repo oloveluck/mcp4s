@@ -17,7 +17,7 @@
 package mcp4s.client.transport
 
 import cats.effect.{Async, Ref, Resource as CatsResource}
-import cats.effect.std.{Queue, Supervisor}
+import cats.effect.std.{Mutex, Queue, Supervisor}
 import cats.syntax.all.*
 import fs2.Stream
 import io.circe.*
@@ -35,6 +35,7 @@ import mcp4s.protocol.Codecs.given
 import mcp4s.transport.{McpChannel, Timeouts}
 
 import scala.concurrent.duration.*
+import scala.util.control.NoStackTrace
 
 /** Streamable HTTP transport configuration for MCP clients.
   *
@@ -62,6 +63,10 @@ final case class HttpTransportConfig[F[_]](
   * flows work exactly as they do over WebSocket. After initialization the client sends the
   * negotiated `MCP-Protocol-Version` on every request, listens on the standalone GET stream, and
   * terminates the session with DELETE when the connection is released.
+  *
+  * When the server has lost the session, because it restarted or the session expired, the client
+  * starts a new one, repeats the subscriptions and log level of the old one, and sends the refused
+  * request again.
   */
 object HttpClientTransport:
 
@@ -89,6 +94,9 @@ object HttpClientTransport:
               versionRef   <- Ref.of[F, Option[String]](None)
               paramsRef    <- Ref.of[F, Map[String, List[McpHeaders.Param]]](Map.empty)
               lastEventRef <- Ref.of[F, Option[String]](None)
+              handshakeRef <- Ref.of[F, Option[JsonRpcRequest]](None)
+              settingsRef  <- Ref.of[F, Map[String, JsonRpcRequest]](Map.empty)
+              renewal      <- Mutex[F]
               inbox        <- Queue.bounded[F, JsonRpcMessage](config.maxQueueSize)
             yield new HttpChannel[F](
               httpClient,
@@ -97,6 +105,9 @@ object HttpClientTransport:
               versionRef,
               paramsRef,
               lastEventRef,
+              handshakeRef,
+              settingsRef,
+              renewal,
               inbox,
               supervisor,
               tracer
@@ -131,6 +142,10 @@ object HttpClientTransport:
       versionRef: Ref[F, Option[String]],
       paramsRef: Ref[F, Map[String, List[McpHeaders.Param]]],
       lastEventRef: Ref[F, Option[String]],
+      // What it takes to start the session again.
+      handshakeRef: Ref[F, Option[JsonRpcRequest]],
+      settingsRef: Ref[F, Map[String, JsonRpcRequest]],
+      renewal: Mutex[F],
       inbox: Queue[F, JsonRpcMessage],
       supervisor: Supervisor[F],
       tracer: Tracer[F]
@@ -145,8 +160,16 @@ object HttpClientTransport:
     def send(message: JsonRpcMessage): F[Unit] =
       message match
         case req: JsonRpcRequest =>
-          requestHeaders(req.method, req.params).flatMap { extra =>
-            post(req.asJson, extra).flatMap(drainResponse(req.id, _))
+          def send(inSession: Boolean) = requestHeaders(req.method, req.params).flatMap { extra =>
+            post(req.asJson, extra).flatMap(drainResponse(req.id, _, inSession))
+          }
+          remember(req) *> sessionIdRef.get.flatMap {
+            case None       => send(inSession = false)
+            case Some(used) =>
+              // The server refused the request without running it, so it can be sent again.
+              send(inSession = true).recoverWith { case SessionLost(_) =>
+                renewSession(used) *> send(inSession = false)
+              }
           }
         case notif: JsonRpcNotification =>
           // Notifications expect no correlated reply; POST them and ignore the (202) body.
@@ -154,12 +177,80 @@ object HttpClientTransport:
         case other =>
           post(other.asJson, Headers.empty).flatMap(_.use(checkStatus))
 
+    /** Note a request that shapes the session, to repeat it in a new one. */
+    private def remember(req: JsonRpcRequest): F[Unit] =
+      def subscription = req.params.flatMap(_.hcursor.get[String]("uri").toOption).mkString
+      req.method match
+        case McpMethod.Initialize           => handshakeRef.set(Some(req))
+        case McpMethod.LoggingSetLevel      => settingsRef.update(_ + (req.method -> req))
+        case McpMethod.ResourcesSubscribe   => settingsRef.update(_ + (subscription -> req))
+        case McpMethod.ResourcesUnsubscribe => settingsRef.update(_ - subscription)
+        case _                              => F.unit
+
+    /** Replace the session `lost` by a new one, unless another request already has. Until that
+      * succeeds the old one stays, so that the next request tries again.
+      */
+    private def renewSession(lost: String): F[Unit] =
+      renewal.lock.surround {
+        (sessionIdRef.get, handshakeRef.get).tupled.flatMap {
+          case (Some(`lost`), Some(handshake)) =>
+            for
+              response               <- postTo(None, None, handshake)
+              (session, initialized) <- response.use { resp =>
+                checkStatus(resp) *> replyTo(handshake.id, resp)
+                  .flatMap(_.as[InitializeResult].liftTo[F])
+                  .tupleLeft(resp.headers.get(SessionHeaderName).map(_.head.value))
+              }
+              version = initialized.protocolVersion
+              _ <- F.raiseUnless(McpVersion.isSupported(version))(
+                McpError.ProtocolVersionMismatch(version, McpVersion.Supported.mkString(", "))
+              )
+              _ <- postTo(
+                session,
+                Some(version),
+                JsonRpcNotification(McpMethod.Initialized, None)
+              ).flatMap(_.use(checkStatus))
+              settings <- settingsRef.get
+              _        <- settings.values.toList.traverse_(setting =>
+                postTo(session, Some(version), setting)
+                  .flatMap(_.use(resp => checkStatus(resp) *> replyTo(setting.id, resp)))
+                  .void
+                  .handleErrorWith(err =>
+                    F.delay(
+                      System.err.println(
+                        s"[MCP Client] ${setting.method} failed in the new session: " +
+                          McpError.describe(err)
+                      )
+                    )
+                  )
+              )
+              _ <- sessionIdRef.set(session) *> lastEventRef.set(None)
+              _ <- negotiated(version)
+            yield ()
+          case _ => F.unit
+        }
+      }
+
+    /** The result in the response to the request `id`. */
+    private def replyTo(id: RequestId, resp: Response[F]): F[Json] =
+      val messages =
+        if isSse(resp) then sseMessages(resp, _ => F.unit)
+        else Stream.eval(resp.asJson.flatMap(_.as[JsonRpcMessage].liftTo[F]))
+      messages
+        .collectFirst {
+          case JsonRpcResponse(`id`, result)     => result.asRight[McpError]
+          case JsonRpcErrorResponse(`id`, error) => Left(McpError.fromJsonRpcError(error, id))
+        }
+        .compile
+        .last
+        .flatMap(_.toRight(McpError.InternalError("No answer")).flatten.liftTo[F])
+
     def negotiated(protocolVersion: String): F[Unit] =
       // 2026-07-28 has no sessions and no standalone GET stream: notifications arrive on
       // subscriptions/listen instead.
       val standalone = config.listen && !McpVersion.isModern(protocolVersion)
       versionRef.set(Some(protocolVersion)) *>
-        (if standalone then supervisor.supervise(listen).void else F.unit)
+        (if standalone then supervisor.supervise(listen(opened = false)).void else F.unit)
 
     def toolsListed(tools: List[Tool]): F[Unit] =
       paramsRef.update(
@@ -210,41 +301,54 @@ object HttpClientTransport:
       }
 
     private def headers: F[Headers] =
+      (sessionIdRef.get, versionRef.get).flatMapN(headers(_, _))
+
+    private def headers(session: Option[String], version: Option[String]): F[Headers] =
       for
         traceHeaders <- tracer.propagate(Headers.empty)
         authed       <- McpAuth.applyTo(
           config.auth,
           traceHeaders.put(Header.Raw(AcceptHeaderName, "application/json, text/event-stream"))
         )
-        sessionIdOpt <- sessionIdRef.get
-        versionOpt   <- versionRef.get
       yield
         val withSession =
-          sessionIdOpt.fold(authed)(id => authed.put(Header.Raw(SessionHeaderName, id)))
-        versionOpt.fold(withSession)(v => withSession.put(Header.Raw(ProtocolVersionHeaderName, v)))
+          session.fold(authed)(id => authed.put(Header.Raw(SessionHeaderName, id)))
+        version.fold(withSession)(v => withSession.put(Header.Raw(ProtocolVersionHeaderName, v)))
 
     /** `base` with every header named in `extra` replaced by extra's value. */
     private def overriding(base: Headers, extra: Headers): Headers =
       Headers(base.headers.filterNot(h => extra.headers.exists(_.name == h.name)) ++ extra.headers)
 
     private def post(body: Json, extra: Headers): F[CatsResource[F, Response[F]]] =
-      headers.map { hs =>
-        httpClient.run(
-          Request[F](method = Method.POST, uri = endpointUri, headers = overriding(hs, extra))
-            .withEntity(body)
-            .withContentType(`Content-Type`(MediaType.application.json))
-        )
-      }
+      headers.map(hs => post(body, hs, extra))
 
-    /** Fail on non-success statuses, surfacing the JSON-RPC error body when the server sent one. A
-      * 404 means the server dropped the session: forget the id so a reconnect re-initializes.
-      */
+    private def post(
+        body: Json,
+        base: Headers,
+        extra: Headers
+    ): CatsResource[F, Response[F]] =
+      httpClient.run(
+        Request[F](method = Method.POST, uri = endpointUri, headers = overriding(base, extra))
+          .withEntity(body)
+          .withContentType(`Content-Type`(MediaType.application.json))
+      )
+
+    /** POST `message` in the given session rather than the current one. */
+    private def postTo(
+        session: Option[String],
+        version: Option[String],
+        message: JsonRpcRequest | JsonRpcNotification
+    ): F[CatsResource[F, Response[F]]] =
+      val (body, method) = message match
+        case r: JsonRpcRequest      => (r.asJson, r.method)
+        case n: JsonRpcNotification => (n.asJson, n.method)
+      headers(session, version).map(post(body, _, methodHeader(method)))
+
+    /** Fail on non-success statuses, surfacing the JSON-RPC error body when the server sent one. */
     private def checkStatus(resp: Response[F]): F[Unit] =
       if resp.status.isSuccess then F.unit
       else
-        val forgetSession =
-          if resp.status == Status.NotFound then sessionIdRef.set(None) else F.unit
-        forgetSession *> resp.bodyText.compile.string.attempt.flatMap { body =>
+        resp.bodyText.compile.string.attempt.flatMap { body =>
           val detail = body.toOption
             .flatMap(b => io.circe.parser.parse(b).flatMap(_.as[JsonRpcErrorResponse]).toOption)
             .map(_.error.message)
@@ -254,11 +358,13 @@ object HttpClientTransport:
 
     /** Consume the response to a posted request: capture the session id, then enqueue every
       * JSON-RPC message it carries until the terminal response for `requestId` arrives. Fails if
-      * the connection ends before that.
+      * the connection ends before that, and with [[SessionLost]] if the server does not know the
+      * session that the request was sent in.
       */
     private def drainResponse(
         requestId: RequestId,
-        response: CatsResource[F, Response[F]]
+        response: CatsResource[F, Response[F]],
+        inSession: Boolean
     ): F[Unit] =
       response
         .use { resp =>
@@ -280,6 +386,8 @@ object HttpClientTransport:
               }
 
           if resp.status.isSuccess then captureSession *> consume
+          else if resp.status == Status.NotFound && inSession then
+            checkStatus(resp).adaptError(err => SessionLost(err.getMessage)).as(answered)
           else
             // A 2026-07-28 server answers protocol errors with a 4xx status and a JSON-RPC error
             // body; hand that to the waiting request so its code (e.g. -32022) survives.
@@ -289,9 +397,7 @@ object HttpClientTransport:
                   io.circe.parser.parse(b).flatMap(_.as[JsonRpcErrorResponse]).toOption
                 ) match
                   case Some(err) =>
-                    val forgetSession =
-                      if resp.status == Status.NotFound then sessionIdRef.set(None) else F.unit
-                    forgetSession *> inbox.offer(
+                    inbox.offer(
                       JsonRpcErrorResponse(
                         if err.id == RequestId.NullId then requestId else err.id,
                         err.error
@@ -302,6 +408,9 @@ object HttpClientTransport:
               .as(answered)
         }
         .flatMap(_.traverse_(cut => resume(requestId, cut, cut.retry.getOrElse(Duration.Zero))))
+
+    /** The answer to a request in a session that the server does not know. */
+    final private case class SessionLost(detail: String) extends Exception with NoStackTrace
 
     /** Where a response stream ended that did not carry the response. */
     final private case class Cut(lastEvent: Option[String], retry: Option[FiniteDuration])
@@ -397,17 +506,26 @@ object HttpClientTransport:
 
     /** Keep the standalone GET stream open for the channel's lifetime, reconnecting with a short
       * backoff when it ends. Stops for good when the server declines (405, or any 4xx).
+      *
+      * @param opened
+      *   whether the stream was open before. Then a 404 means that the session is lost; else the
+      *   server may just not have this stream.
       */
-    private def listen: F[Unit] =
-      def once: F[Boolean] =
-        val note = (event: ServerSentEvent) =>
-          event.id.traverse_(id => lastEventRef.set(Some(id.value)))
-        lastEventRef.get
-          .flatMap(getStream)
-          .flatMap(_.use { resp =>
+    private def listen(opened: Boolean): F[Unit] =
+      val note = (event: ServerSentEvent) =>
+        event.id.traverse_(id => lastEventRef.set(Some(id.value)))
+      val again = (opened: Boolean) => F.sleep(1.second) *> listen(opened)
+      (lastEventRef.get.flatMap(getStream), sessionIdRef.get)
+        .flatMapN { (stream, session) =>
+          stream.use { resp =>
             if resp.status.isSuccess && isSse(resp) then
-              sseMessages(resp, note).evalMap(inbox.offer).compile.drain.as(true)
-            else F.pure(resp.status.responseClass == Status.ServerError)
-          })
-          .handleError(_ => true)
-      once.flatMap(retry => if retry then F.sleep(1.second) *> listen else F.unit)
+              sseMessages(resp, note).evalMap(inbox.offer).compile.drain.attempt.as(again(true))
+            else if resp.status == Status.NotFound && opened then
+              // A new session opens a stream of its own.
+              F.pure(session.traverse_(renewSession).handleErrorWith(_ => again(true)))
+            else if resp.status.responseClass == Status.ServerError then F.pure(again(opened))
+            else F.pure(F.unit)
+          }
+        }
+        .handleError(_ => again(opened))
+        .flatten

@@ -28,8 +28,8 @@ val config = HttpConfig(allowedHosts = Set("mcp.example.com"))
   that by hand.
 - **`404` for a session that used to work.** The session ended: it expired, or the server
   restarted. Sessions live in memory, so behind a load balancer each client must also keep
-  reaching the same instance. Connect again to start a new session, or use the stateless
-  2026-07-28 revision, which has none.
+  reaching the same instance. The mcp4s client starts a new session by itself; other clients may
+  have to connect again. The stateless 2026-07-28 revision has no sessions.
 - **`Unsupported MCP-Protocol-Version`** (`400`). The client asked for a revision that mcp4s does
   not speak. [Version support](../project/version-support.md) lists those it does.
 

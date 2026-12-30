@@ -58,8 +58,9 @@ handshake.
 **DELETE** ends the session.
 
 State belongs to sessions. The server issues an `Mcp-Session-Id` in response to `initialize`, and
-the client sends it back on every later request. A request with an unknown id gets `404`, and the
-client then starts a new session. The negotiated protocol version travels in the
+the client sends it back on every later request. A request with an unknown id gets `404`. The
+mcp4s client then starts a new session, repeats its subscriptions and log level there, and sends the
+request again, so calls go on after a server restart. The negotiated protocol version travels in the
 `MCP-Protocol-Version` header, and an unsupported version is refused with `400`. For a stateless
 deployment, set `enableSessions = false`: there is one shared session, no session header, and
 `initialize` is accepted more than once.
