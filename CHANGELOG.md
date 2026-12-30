@@ -1,20 +1,6 @@
 # Changelog
 
-## Unreleased
-
-### Fixed
-
-- A handler that fails with an exception that has no message (such as `new RuntimeException()`)
-  now gets an error reply naming the exception. Before, encoding the reply threw a
-  `NullPointerException`. This affected 2025-11-25 server sessions and the client's handlers.
-- A JSON-RPC `id` of `{}` or `[]` is rejected. It used to be read as `null`.
-
-### Changed
-
-- Requests on 2025-11-25 sessions allocate less: about 30% less for `tools/call`, 38% for
-  `tools/list` and 28% for `resources/read`, measured with the in-memory JMH benchmarks.
-
-## 0.5.0 - 2026-12-29
+## 0.5.0 - 2026-12-30
 
 Tasks on MCP 2026-07-28: the server and client implement the `io.modelcontextprotocol/tasks`
 extension (SEP-2663), and every tasks scenario of the 2026-07-28 conformance suite passes.
@@ -45,6 +31,27 @@ extension (SEP-2663), and every tasks scenario of the 2026-07-28 conformance sui
 - `ToolContext` has a new abstract method, `startTask`. Custom `ToolContext` implementations
   must add it (`F.unit` keeps the old behaviour).
 - The 2026-07-28 conformance suite is pinned to its 0.2.0 release (was 0.2.0-alpha.12).
+- With `HttpConfig.enableSessions = false`, `notifications/cancelled` is accepted but ignored:
+  nothing says which client's request it means. Disconnecting still cancels a streamed request.
+- Requests on 2025-11-25 sessions allocate less: about 30% less for `tools/call`, 38% for
+  `tools/list` and 28% for `resources/read`, measured with the in-memory JMH benchmarks.
+
+### Fixed
+
+- **Clients could affect each other when HTTP sessions were disabled**
+  (`HttpConfig.enableSessions = false`). Two clients using the same request id at once could
+  receive each other's log and progress messages, or cancel each other's requests. The default,
+  with sessions, was not affected.
+- A handler that fails with an exception that has no message (such as `new RuntimeException()`)
+  now gets an error reply naming the exception. Before, encoding the reply threw a
+  `NullPointerException`. This affected 2025-11-25 server sessions and the client's handlers.
+- `tasks/result` (2025-11-25) fails when the task's TTL runs out. It used to wait forever.
+- Closing an HTTP session no longer blocks when its client has stopped reading, and stopping the
+  server shuts its sessions down.
+- Malformed params on 2025-11-25 sessions are answered with `-32602` (invalid params) instead of
+  `-32603` (internal error).
+- A JSON-RPC `id` of `{}` or `[]` is rejected. It used to be read as `null`.
+- The links in the published metadata point at `oloveluck/mcp4s`.
 
 ## 0.4.0 - 2026-12-16
 
