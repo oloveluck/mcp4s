@@ -618,9 +618,7 @@ object HttpTransport:
     private def events(stream: HttpSession.Stream[F]): Stream[F, ServerSentEvent] =
       val eventId  = (n: Long) => ServerSentEvent.EventId(s"${stream.id}-$n")
       val priming  = ServerSentEvent(data = Some(""), id = Some(eventId(0)))
-      val messages = Stream
-        .fromQueueNoneTerminated(stream.queue)
-        .zipWithIndex
+      val messages = stream.messages.zipWithIndex
         .map { (msg, i) =>
           ServerSentEvent(
             data = Some(msg.asJson.noSpaces),

@@ -16,9 +16,11 @@
 
 package mcp4s.server.transport
 
+import cats.Functor
 import cats.effect.{Async, Ref, Resource as CatsResource}
-import cats.effect.std.{Queue, SecureRandom, UUIDGen}
+import cats.effect.std.{SecureRandom, UUIDGen}
 import cats.syntax.all.*
+import fs2.concurrent.Channel
 import org.typelevel.otel4s.trace.Tracer
 import mcp4s.protocol.*
 import mcp4s.server.{Dispatcher, Server}
@@ -105,21 +107,23 @@ final class HttpSession[F[_]] private (
 
   private def newStream: F[HttpSession.Stream[F]] =
     for
-      n     <- streamCounter.updateAndGet(_ + 1)
-      queue <- Queue.bounded[F, Option[JsonRpcMessage]](config.maxQueueSize)
-    yield HttpSession.Stream(n.toString, queue)
+      n       <- streamCounter.updateAndGet(_ + 1)
+      channel <- Channel.bounded[F, JsonRpcMessage](config.maxQueueSize)
+    yield HttpSession.Stream(n.toString, channel)
 
 object HttpSession:
 
-  /** An SSE stream: its id (the prefix of every event id it emits) and its message queue. `None`
-    * terminates the stream.
+  /** An SSE stream: its id (the prefix of every event id it emits) and its messages. Sending waits
+    * while the client is `maxQueueSize` messages behind. Closing never waits: messages already sent
+    * are still delivered to a client that is reading, and later ones are dropped.
     */
   final private[transport] case class Stream[F[_]](
       id: String,
-      queue: Queue[F, Option[JsonRpcMessage]]
+      private val channel: Channel[F, JsonRpcMessage]
   ):
-    def send(message: JsonRpcMessage): F[Unit] = queue.offer(Some(message))
-    def close: F[Unit]                         = queue.offer(None)
+    def send(message: JsonRpcMessage)(using Functor[F]): F[Unit] = channel.send(message).void
+    def close(using Functor[F]): F[Unit]                         = channel.close.void
+    def messages: fs2.Stream[F, JsonRpcMessage]                  = channel.stream
 
   /** Create a new HTTP session with a fresh dispatcher and full bidirectional context support.
     *
