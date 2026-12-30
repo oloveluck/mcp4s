@@ -26,6 +26,8 @@ import mcp4s.client.transport.{
   WebSocketTransportConfig
 }
 
+import scala.concurrent.duration.*
+
 /** JVM-only transport bindings (`import mcp4s.client.syntax.*`).
   *
   * The cross-platform bindings (`client.stdio(...)`, `client.http(config, httpClient)`) need no
@@ -58,7 +60,7 @@ object syntax:
         Async[F],
         Network[F]
     ): Resource[F, McpConnection[F]] =
-      EmberClientBuilder.default[F].build.flatMap(client.http(config, _))
+      emberFor(config).build.flatMap(client.http(config, _))
 
     /** Connect over Streamable HTTP at `uri`, building an Ember client for you (JVM-only). */
     def http(uri: String)(using Async[F], Network[F]): Resource[F, McpConnection[F]] =
@@ -81,14 +83,24 @@ object syntax:
         Async[F],
         Network[F]
     ): Resource[F, McpConnection[F]] =
-      EmberClientBuilder
-        .default[F]
-        .build
+      emberFor(config).build
         .flatMap(builder.http(config, _)(using summon[Async[F]])(using tracerOrNoop[F]))
 
     /** Connect over Streamable HTTP at `uri`, building an Ember client for you (JVM-only). */
     inline def http(uri: String)(using Async[F], Network[F]): Resource[F, McpConnection[F]] =
       builder.http(HttpTransportConfig[F](uri))
+
+  /** An Ember client that waits as long as `config` says. Ember's own limits, 45 seconds for a
+    * response to start and 60 without data, would end slow calls earlier.
+    */
+  private[client] def emberFor[F[_]: Async: Network](
+      config: HttpTransportConfig[F]
+  ): EmberClientBuilder[F] =
+    val longest = config.timeouts.request.max(config.timeouts.init)
+    EmberClientBuilder
+      .default[F]
+      .withTimeout(longest)
+      .withIdleConnectionTime(longest + 1.minute)
 
   /** The `Tracer[F]` in scope at the inline site, or noop when none is given. */
   private inline def tracerOrNoop[F[_]](using Async[F]): Tracer[F] =

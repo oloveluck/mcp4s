@@ -95,7 +95,8 @@ A 2026-07-28 request needs no session. The server checks the standard headers ag
 
 A mismatch gets `400` with error `-32020`, an unsupported version gets `400` with `-32022`, and an
 unknown or removed method gets `404`. The reply is plain JSON, unless the handler sends
-notifications first; then it is an SSE stream that ends with the reply. A
+notifications first or takes longer than `keepAliveInterval` (30 seconds); then it is an SSE stream
+that ends with the reply. A
 `subscriptions/listen` stream stays open until the client closes it.
 
 **Security.** A server bound to localhost or `0.0.0.0` rejects requests whose `Host` or `Origin`
@@ -127,6 +128,11 @@ The WebSocket *client* transport is JVM-only, because it is built on the JDK's H
 Every client transport takes the same `Timeouts`: how long to wait for a response, and how long
 connecting plus the handshake may take. The server has its own timeout for requests it sends to
 the client. It is generous by default, because a person or a model may be answering.
+
+An http4s `Client` that you pass in has limits of its own. Ember's defaults give up when a response
+takes 45 seconds to start or is silent for 60. An mcp4s server sends a sign of life every 30 seconds,
+but other servers may not: raise the limits with `withTimeout` and `withIdleConnectionTime` if their
+tools are slow. `http(url)` without a `Client` follows `Timeouts`.
 
 Retries are deliberately not built in. For HTTP, wrap the http4s `Client` you pass to the
 transport in `Retry` middleware. For WebSocket and stdio, acquire the connection `Resource`
