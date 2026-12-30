@@ -1,0 +1,20 @@
+/* Site overrides on top of Helium's defaults. */
+
+/* Helium wraps code (pre-wrap + break-all), which splits lines mid-token.
+   Keep code lines intact and let a wide block scroll instead. */
+pre,
+pre code {
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+pre {
+  overflow-x: auto;
+}
+
+/* Tables: keep wide tables inside the content column. */
+table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
