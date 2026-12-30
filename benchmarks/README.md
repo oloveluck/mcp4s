@@ -10,7 +10,7 @@ There are three complementary layers:
 |-------|------|------------------|
 | **Micro** | JMH (`sbt-jmh`) | The in-memory request hot path with no network: codec decode, `Dispatcher` routing, tool lookup + execute + encode. |
 | **End-to-end** | `ThroughputDriver` | The full stack over a real transport: codecs + fs2 + ember + sessions + concurrency. Also a resilience probe (counts failed calls under load). |
-| **SLO regression** | `McpBenchmark.run` / `McpPerformanceSuite` (in `mcp4s-testkit`, weaver) | Reusable load run against any `Server[IO]` — a one-liner returning a `PerfReport`, or a weaver suite asserting a `PerfProfile`'s SLOs (failure rate / throughput / p99). See [Testing](../docs/content/testing/README.md). |
+| **SLO regression** | `McpBenchmark.run` / `McpPerformanceSuite` (in `mcp4s-testkit`, weaver) | Reusable load run against any `Server[IO]` — a one-liner returning a `PerfReport`, or a weaver suite asserting a `PerfProfile`'s SLOs (failure rate / throughput / p99). See [Testing](../docs/content/guides/testing.md). |
 
 JMH tells you how fast the *core* is and how much it allocates; the driver and the perf suite
 tell you what a *client actually experiences* and whether the system stays correct under
@@ -167,11 +167,21 @@ justifies the two-layer approach.
   skipping the span + attributes entirely changed `dispatchToolsCall` by **~0 bytes/op** — the
   noop span costs effectively nothing, so the branch was not kept. The overhead lives in the
   per-request cancellation machinery instead (see below).
-- **Open — per-request dispatch overhead (~4 KB on `tools/call`).** Beyond codecs, each request
-  allocates a cancellation `Deferred`, a `race`, and two in-flight `Map` updates (all
-  tracer-independent — the noop span was ruled out above). Making cancellation bookkeeping
-  cheaper (e.g. only for transports that can actually deliver `notifications/cancelled`) is the
-  next candidate.
+- **✅ RESOLVED — cancellation cost two fibers per request.** Each request raced its handler
+  against a cancellation `Deferred`. The handler now runs in one fiber, and
+  `notifications/cancelled` cancels that fiber directly. Together with cheaper codecs (null fields
+  are skipped instead of added and then removed), before and after on the same machine:
+
+  | Benchmark | before | after | |
+  |-----------|-------:|------:|--|
+  | `dispatchToolsCall` | 9,160 B/op | 6,441 B/op | **−30%** |
+  | `dispatchToolsList` | 5,846 B/op | 3,627 B/op | **−38%** |
+  | `dispatchResourcesRead` | 7,912 B/op | 5,707 B/op | **−28%** |
+  | `encodeToolResult` | 2,320 B/op | 1,816 B/op | **−22%** |
+  | `decodeToolsCallRequest` | 2,608 B/op | 2,240 B/op | **−14%** |
+
+  Measured on Linux / OpenJDK 21 with one fork. `baseline.json` and the table above predate this
+  change.
 
 ## Roadmap
 
@@ -179,6 +189,7 @@ justifies the two-layer approach.
 2. ✅ Committed baseline + allocations-per-op comparison workflow.
 3. ✅ Optimizations: list-encoding cache (−80% `tools/list`), precompiled template regex
    (−28% template read), Map-based handler table (flat tool lookup vs N).
-4. Next: cheaper per-request cancellation bookkeeping; resilience/soak scenarios in the driver
+4. ✅ One fiber per request instead of two for cancellation (−30% `tools/call`).
+5. Next: refresh `baseline.json`; resilience/soak scenarios in the driver
    (bounded-queue saturation, `maxSessions` limits, chaos/jittered servers).
-5. Optional: CI regression gating against the checked-in baseline.
+6. Optional: CI regression gating against the checked-in baseline.

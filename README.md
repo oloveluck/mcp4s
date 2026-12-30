@@ -1,12 +1,12 @@
 # MCP4S
 
-A Scala implementation of the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) for the Typelevel ecosystem.
+Build [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) servers and clients in
+Scala 3. MCP is how AI applications such as Claude call your functions and read your data.
 
 [![Docs](https://img.shields.io/badge/docs-oloveluck.github.io%2Fmcp4s-blue)](https://oloveluck.github.io/mcp4s/) [![Maven Central](https://img.shields.io/maven-central/v/io.github.oloveluck/mcp4s-core_3)](https://central.sonatype.com/search?q=io.github.oloveluck)
 
-## Overview
-
-MCP4S provides a type-safe, functional implementation of MCP for Scala 3 using cats-effect, fs2, http4s, and circe. It enables Scala applications to act as MCP servers (providing tools, resources, and prompts) or clients (consuming MCP servers).
+You describe a tool's arguments as a case class, and mcp4s works out the JSON Schema, decoding and
+validation. It is built on cats-effect, fs2, http4s and circe.
 
 ## Installation
 
@@ -23,17 +23,53 @@ libraryDependencies ++= Seq(
 `%%%` cross-resolves the artifact for your platform — mcp4s is published for
 the JVM, Scala.js (Node), and Scala Native. (Use `%%` for a JVM-only project.)
 
-## Quick Start
+## Quick start
 
-See the [documentation site](https://oloveluck.github.io/mcp4s/getting-started.html) for server and client examples.
+A server with one tool, `add`, on `http://localhost:3000/mcp`:
+
+```scala
+import cats.effect.*
+import mcp4s.protocol.ServerInfo
+import mcp4s.server.*
+import mcp4s.server.dsl.*
+
+@description("Add two numbers")
+case class AddArgs(a: Double, b: Double) derives Schema
+
+object Calculator extends IOApp.Simple:
+  val add = Tool.from[AddArgs].handle[IO](args => IO.pure(ok(s"${args.a + args.b}")))
+
+  def run = McpServer[IO](ServerInfo("calculator", "1.0.0")).withTools(add).http().run
+```
+
+And a client that calls it:
+
+```scala
+import cats.effect.*
+import io.circe.Json, io.circe.syntax.*
+import mcp4s.client.*
+import mcp4s.client.syntax.*
+import mcp4s.protocol.*
+
+object Client extends IOApp.Simple:
+  def run =
+    McpClientBuilder[IO](ClientInfo("my-client", "1.0.0")).http("http://localhost:3000/mcp").use: conn =>
+      conn
+        .callTool("add", Json.obj("a" -> 5.asJson, "b" -> 3.asJson))
+        .flatMap(sum => IO.println(sum.textContent))
+```
+
+[Getting started](https://oloveluck.github.io/mcp4s/getting-started.html) adds resources and
+prompts, and shows how to use stdio (for Claude Desktop) or WebSocket instead of HTTP.
 
 ## Modules
 
 | Module | Description |
 |--------|-------------|
-| **core** | Protocol types, JSON-RPC messages, codec definitions |
-| **server** | MCP server with Streamable HTTP, WebSocket, and stdio transports |
-| **client** | MCP client for connecting to servers |
+| **core** | The protocol's types and their JSON encoding |
+| **server** | Servers over HTTP, WebSocket or stdio |
+| **client** | Clients that connect to MCP servers |
+| **testkit** | Fixtures and ready-made suites for testing your own server |
 
 ## Development
 
@@ -48,7 +84,7 @@ sbt publishLocal         # Publish locally
 sbt rootJVM/test
 ```
 
-See the [documentation site](https://oloveluck.github.io/mcp4s/) for guides on tools, resources, prompts, transports, and testing.
+The [documentation site](https://oloveluck.github.io/mcp4s/) has guides for servers, clients, transports and testing.
 
 ## License
 
