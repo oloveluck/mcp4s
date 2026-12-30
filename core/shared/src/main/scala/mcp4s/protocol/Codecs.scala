@@ -205,77 +205,89 @@ object Codecs:
 
   // === JSON Schema ===
 
-  // Schemas keep keywords they have no field for in `extra` (see JsonSchema).
+  // A schema may say more than its fields can hold: other keywords, and other values for the known
+  // ones, such as `"type": ["string", "null"]`. All of that is kept in `extra`, so that one unusual
+  // schema neither fails a whole listing nor changes on its way through.
 
   private val ExtraField = "extra"
 
-  private def withExtra[A](known: Set[String], extra: A => Map[String, Json])(
-      enc: Encoder[A]
-  ): Encoder[A] =
+  private def withExtra[A](extra: A => Map[String, Json])(enc: Encoder.AsObject[A]): Encoder[A] =
     Encoder.instance { a =>
-      val typed = enc(a).dropNullValues.asObject.getOrElse(JsonObject.empty).remove(ExtraField)
+      val typed = enc.encodeObject(a).remove(ExtraField).filter((_, value) => !value.isNull)
       Json.fromJsonObject(
-        extra(a).foldLeft(typed)((obj, kv) => if known(kv._1) then obj else obj.add(kv._1, kv._2))
+        extra(a).foldLeft(typed)((obj, kv) =>
+          if obj.contains(kv._1) then obj else obj.add(kv._1, kv._2)
+        )
       )
     }
 
-  private def collectExtra[A](known: Set[String], prepare: JsonObject => JsonObject = identity)(
-      dec: Decoder[A]
-  ): Decoder[A] =
-    Decoder.instance { c =>
-      c.focus.flatMap(_.asObject) match
-        case Some(obj) =>
-          val extra = obj.filterKeys(k => !known(k))
-          dec.decodeJson(
-            Json.fromJsonObject(prepare(obj).add(ExtraField, Json.fromJsonObject(extra)))
-          )
-        case None => dec(c)
-    }
+  /** Reads the keywords of one schema, and remembers which of them a field could hold. */
+  final private class Keywords(cursor: HCursor, obj: JsonObject):
+    private var held = Set.empty[String]
 
-  private val SchemaPropertyKeys: Set[String] = Set(
-    "type",
-    "description",
-    "enum",
-    "default",
-    "oneOf",
-    "enumNames",
-    "items",
-    "anyOf",
-    "properties",
-    "required",
-    "additionalProperties",
-    "$ref"
-  )
+    def get[A: Decoder](key: String): Option[A] =
+      val value = cursor.get[Option[A]](key).toOption.flatten
+      if value.isDefined then held += key
+      value
 
-  private val SchemaKeys: Set[String] = Set(
-    "type",
-    "properties",
-    "required",
-    "$schema",
-    "description",
-    "enum",
-    "oneOf",
-    "items",
-    "additionalProperties",
-    "$defs"
-  )
+    def rest: Map[String, Json] = obj.filterKeys(!held(_)).toMap
 
   given Encoder[JsonSchemaProperty] =
-    withExtra[JsonSchemaProperty](SchemaPropertyKeys, _.extra)(deriveEncoder[JsonSchemaProperty])
-  given Decoder[JsonSchemaProperty] =
-    collectExtra[JsonSchemaProperty](SchemaPropertyKeys)(deriveDecoder[JsonSchemaProperty])
+    withExtra[JsonSchemaProperty](_.extra)(deriveEncoder[JsonSchemaProperty])
+
+  given schemaProperty: Decoder[JsonSchemaProperty] = Decoder.instance { cursor =>
+    (cursor.value.asObject, cursor.value.asBoolean) match
+      case (Some(obj), _) =>
+        val k        = Keywords(cursor, obj)
+        val property = JsonSchemaProperty(
+          `type` = k.get[String]("type"),
+          description = k.get[String]("description"),
+          `enum` = k.get[List[String]]("enum"),
+          default = k.get[Json]("default"),
+          oneOf = k.get[List[Json]]("oneOf"),
+          enumNames = k.get[List[String]]("enumNames"),
+          items = k.get("items")(using schemaProperty),
+          anyOf = k.get[List[Json]]("anyOf"),
+          properties = k.get("properties")(using
+            Decoder.decodeMap(using KeyDecoder.decodeKeyString, schemaProperty)
+          ),
+          required = k.get[List[String]]("required"),
+          additionalProperties = k.get[Json]("additionalProperties"),
+          `$ref` = k.get[String]("$ref")
+        )
+        Right(property.copy(extra = k.rest))
+      // The schema `true` accepts everything, like `{}`; `false` accepts nothing.
+      case (_, Some(true))  => Right(JsonSchemaProperty(None))
+      case (_, Some(false)) => Right(JsonSchemaProperty(None, extra = Map("not" -> Json.obj())))
+      case _                => Left(DecodingFailure("Expected a JSON Schema", cursor.history))
+  }
 
   given Encoder[JsonSchema] =
-    withExtra[JsonSchema](SchemaKeys, _.extra)(
+    withExtra[JsonSchema](_.extra)(
       deriveEncoder[JsonSchema].mapJsonObject(o =>
         if o("type").contains(Json.fromString("")) then o.remove("type") else o
       )
     )
-  given Decoder[JsonSchema] =
-    collectExtra[JsonSchema](
-      SchemaKeys,
-      obj => if obj.contains("type") then obj else obj.add("type", Json.fromString(""))
-    )(deriveDecoder[JsonSchema])
+
+  given Decoder[JsonSchema] = Decoder.instance { cursor =>
+    cursor.value.asObject.toRight(DecodingFailure("Expected a JSON Schema", cursor.history)).map {
+      obj =>
+        val k      = Keywords(cursor, obj)
+        val schema = JsonSchema(
+          `type` = k.get[String]("type").getOrElse(""),
+          properties = k.get[Map[String, JsonSchemaProperty]]("properties"),
+          required = k.get[List[String]]("required"),
+          `$schema` = k.get[String]("$schema"),
+          description = k.get[String]("description"),
+          `enum` = k.get[List[String]]("enum"),
+          oneOf = k.get[List[Json]]("oneOf"),
+          items = k.get[JsonSchemaProperty]("items"),
+          additionalProperties = k.get[Json]("additionalProperties"),
+          `$defs` = k.get[Map[String, Json]]("$defs")
+        )
+        schema.copy(extra = k.rest)
+    }
+  }
 
   // === Tools ===
 
@@ -452,10 +464,24 @@ object Codecs:
   // === Prompts ===
 
   given Encoder[PromptArgument] = derivedEncoder[PromptArgument]
-  given Decoder[PromptArgument] = deriveDecoder
+  given Decoder[PromptArgument] = Decoder.instance: cursor =>
+    for
+      name        <- cursor.get[String]("name")
+      description <- cursor.get[Option[String]]("description")
+      required    <- cursor.getOrElse[Boolean]("required")(false)
+      title       <- cursor.get[Option[String]]("title")
+    yield PromptArgument(name, description, required, title)
 
   given Encoder[Prompt] = derivedEncoder[Prompt]
-  given Decoder[Prompt] = deriveDecoder
+  given Decoder[Prompt] = Decoder.instance: cursor =>
+    for
+      name        <- cursor.get[String]("name")
+      description <- cursor.get[Option[String]]("description")
+      arguments   <- cursor.getOrElse[List[PromptArgument]]("arguments")(Nil)
+      title       <- cursor.get[Option[String]]("title")
+      icons       <- cursor.get[Option[List[Icon]]]("icons")
+      meta        <- cursor.get[Option[Json]]("_meta")
+    yield Prompt(name, description, arguments, title, icons, meta)
 
   given Encoder[Role] = Encoder.encodeString.contramap:
     case Role.User      => "user"
