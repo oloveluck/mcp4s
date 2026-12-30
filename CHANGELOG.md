@@ -5,6 +5,9 @@
 ### Added
 
 - `WebSocketConfig.allowedOrigins`: origins whose web pages may connect.
+- `HttpConfig.allowedHosts`: host names the server answers to besides localhost.
+- `shutdownTimeout` in `HttpConfig` and `WebSocketConfig`: how long running requests may take to
+  finish when a server stops.
 
 ### Changed
 
@@ -17,9 +20,22 @@
 - The client handles notifications beside its receive loop, still one at a time and in order. A
   request's result can now arrive before the handler of an earlier notification has finished.
 - The ids of 2025-11-25 tasks are random UUIDs.
+- A client request that times out is cancelled on the server, and a tool that gives up on a sampling
+  or elicitation request cancels it on the client.
+
+### Performance
+
+- WebSocket replies are sent at once. TCP held each one back for over 40 ms, so calls per second
+  over 8 local connections rise from about 170 to about 2,000.
 
 ### Fixed
 
+- **A server on `0.0.0.0`, the default, answered `403` to every request for its own host name.** Set
+  `HttpConfig.allowedHosts`; the error message now says so.
+- **Stopping a server took 30 seconds while any client was connected.** Idle connections no longer
+  hold it up.
+- The client ignored a server's cancellation of a sampling or elicitation request. Its handler is
+  now stopped.
 - **Any web page could connect to a local WebSocket server**, because `Origin` was not checked.
 - **A failing client handler no longer breaks the connection.** When a notification handler or
   progress callback failed, or an answer to the server could not be delivered, the client stopped

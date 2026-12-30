@@ -52,6 +52,11 @@ import scala.concurrent.duration.*
   * @param allowedOrigins
   *   `Origin` values accepted in addition to the localhost origins that are always accepted on a
   *   localhost binding. Requests with any other `Origin` are refused with 403.
+  * @param allowedHosts
+  *   host names the server answers to in addition to localhost, such as `mcp.example.com`. Needed
+  *   when it is bound to `0.0.0.0` (the default) and reached by another name, as in a container:
+  *   other `Host` headers are refused with 403. `*` accepts any; use it only where a proxy or
+  *   authentication keeps web pages out.
   * @param keepAliveInterval
   *   how often an SSE comment is written to idle streams so intermediaries keep them open
   */
@@ -65,7 +70,10 @@ final case class HttpConfig(
     allowedOrigins: Set[String] = Set.empty,
     keepAliveInterval: FiniteDuration = 30.seconds,
     /** How requests of the stateless revision (2026-07-28) are served. */
-    stateless: StatelessConfig = StatelessConfig.default
+    stateless: StatelessConfig = StatelessConfig.default,
+    /** How long [[HttpTransport.serve]] lets running requests finish when it stops. */
+    shutdownTimeout: FiniteDuration = 30.seconds,
+    allowedHosts: Set[String] = Set.empty
 )
 
 object HttpConfig:
@@ -124,7 +132,9 @@ object HttpTransport:
   /** Return the raw MCP `HttpRoutes` without CORS or auth wrapping.
     *
     * Use this to embed MCP routes in an existing http4s application and compose standard http4s
-    * middleware (CORS, auth, etc.) yourself.
+    * middleware (CORS, auth, etc.) yourself. On shutdown Ember waits for every connected client,
+    * for its own `shutdownTimeout` (30 seconds by default); [[serve]] waits for running requests
+    * only.
     *
     * @param server
     *   The MCP server to serve
@@ -134,6 +144,14 @@ object HttpTransport:
   def routes[F[_]: Async](
       server: Server[F],
       config: HttpConfig = HttpConfig.default
+  )(using Tracer[F]): CatsResource[F, HttpRoutes[F]] =
+    routes(server, config, Async[F].never)
+
+  /** The routes, whose long-lived SSE streams end when `closed` completes. */
+  private def routes[F[_]: Async](
+      server: Server[F],
+      config: HttpConfig,
+      closed: F[Unit]
   )(using Tracer[F]): CatsResource[F, HttpRoutes[F]] =
     val sessions: CatsResource[F, Sessions[F]] =
       if config.enableSessions then
@@ -152,9 +170,12 @@ object HttpTransport:
       s         <- sessions
       stateless <- StatelessHandler[F](server, config.stateless)
       requests  <- CatsResource.eval(Ref.of[F, Long](0L))
-    yield new Routes[F](s, stateless, server, config, requests, summon[Tracer[F]]).routes
+    yield new Routes[F](s, stateless, server, config, requests, closed, summon[Tracer[F]]).routes
 
   /** Start an HTTP server for the given MCP server.
+    *
+    * When released it ends long-lived SSE streams, lets running requests finish for up to
+    * `config.shutdownTimeout`, and closes all connections.
     *
     * @param server
     *   The MCP server to serve
@@ -166,14 +187,17 @@ object HttpTransport:
       config: HttpConfig = HttpConfig.default
   )(using Tracer[F]): CatsResource[F, Http4sServer] =
     for
-      mcpRoutes  <- routes(server, config)
+      shutdown   <- CatsResource.eval(GracefulShutdown[F])
+      mcpRoutes  <- routes(server, config, shutdown.closed)
       httpServer <- EmberServerBuilder
         .default[F]
         .withHost(config.host)
         .withPort(config.port)
-        .withHttpApp(Router("/" -> mcpRoutes).orNotFound)
+        .withHttpApp(shutdown.trackRequests(Router("/" -> mcpRoutes).orNotFound))
+        .withShutdownTimeout(GracefulShutdown.FlushTimeout)
         .withIdleTimeout(10.minutes) // SSE streams need long idle timeout
         .build
+      _ <- CatsResource.onFinalize(shutdown.close *> shutdown.awaitIdle(config.shutdownTimeout))
     yield httpServer
 
   /** How requests map onto sessions: per-client sessions keyed by `Mcp-Session-Id`, or one shared
@@ -206,6 +230,7 @@ object HttpTransport:
       server: Server[F],
       config: HttpConfig,
       requestCounter: Ref[F, Long],
+      closed: F[Unit],
       tracer: Tracer[F]
   )(using F: Async[F]):
     private val dsl = new Http4sDsl[F] {}
@@ -234,15 +259,18 @@ object HttpTransport:
     private def guarded(req: Request[F], method: String)(
         handle: Span[F] => F[Response[F]]
     ): F[Response[F]] =
-      if !LocalBinding.isValidHost(req, config.host) ||
-        !LocalBinding.isValidOrigin(req, config.host, config.allowedOrigins)
-      then
+      def refused(reason: String): F[Response[F]] =
         Forbidden(
-          JsonRpcErrorResponse(
+          errorBody(
             RequestId.NullId,
-            JsonRpcError.invalidRequest("DNS rebinding protection: invalid Host or Origin header")
-          ).asJson
+            JsonRpcError.invalidRequest(s"DNS rebinding protection: $reason")
+          )
         )
+      val refusedHost = LocalBinding.refusedHost(req, config.host, config.allowedHosts)
+      if refusedHost.isDefined then
+        refused(s"Host '${refusedHost.mkString}' is not in HttpConfig.allowedHosts")
+      else if !LocalBinding.isValidOrigin(req, config.host, config.allowedOrigins) then
+        refused("the Origin header is not in HttpConfig.allowedOrigins")
       else
         req.headers.get(ProtocolVersionHeaderName).map(_.head.value.trim) match
           // A POST is checked once its era is known: a modern request answers an unsupported
@@ -459,7 +487,7 @@ object HttpTransport:
           case Right(StatelessHandler.Outcome.Listen(_, notifications)) =>
             span.addAttribute(Attribute("http.status_code", 200L)) *>
               Ok(
-                sseOf(notifications, keepAlive = true).onFinalize(fiber.cancel),
+                untilClosed(sseOf(notifications, keepAlive = true)).onFinalize(fiber.cancel),
                 `Content-Type`(SseMediaType),
                 Header.Raw(CIString("X-Accel-Buffering"), "no")
               )
@@ -487,6 +515,10 @@ object HttpTransport:
           span.addAttribute(Attribute("http.status_code", 400L)) *> BadRequest(body)
         case StatelessHandler.HttpStatus.NotFound =>
           span.addAttribute(Attribute("http.status_code", 404L)) *> NotFound(body)
+
+    /** A stream that lasts as long as the client wants it to must not outlast the server. */
+    private def untilClosed[A](stream: Stream[F, A]): Stream[F, A] =
+      stream.interruptWhen(closed.attempt)
 
     private def sseOf(
         messages: Stream[F, JsonRpcMessage],
@@ -600,7 +632,7 @@ object HttpTransport:
                 )
               )
             case (Some(stream), release) =>
-              val body = Stream.bracket(F.unit)(_ => release) >> events(stream)
+              val body = Stream.bracket(F.unit)(_ => release) >> untilClosed(events(stream))
               Ok(body, `Content-Type`(SseMediaType)).map(withSessionHeader(session))
           }
         }

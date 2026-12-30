@@ -36,13 +36,18 @@ private[transport] object LocalBinding:
   private def hostnameOf(hostHeader: String): String =
     // "[::1]:3000" keeps its brackets; "localhost:3000" drops the port.
     if hostHeader.startsWith("[") then hostHeader.takeWhile(_ != ']') + "]"
-    else hostHeader.split(":").head.toLowerCase
+    else hostHeader.takeWhile(_ != ':').toLowerCase
 
-  /** On a localhost binding the `Host` header must name localhost. */
-  def isValidHost[F[_]](req: Request[F], binding: Host): Boolean =
-    !isLocal(binding) ||
-      req.headers.get(CIString("Host")).map(_.head.value).forall { h =>
-        LocalNames.contains(hostnameOf(h))
+  /** The `Host` header, if the server must not answer to it: on a localhost binding it must name
+    * localhost or one of the `allowed` host names, which are compared without their port. `*`
+    * allows any.
+    */
+  def refusedHost[F[_]](req: Request[F], binding: Host, allowed: Set[String]): Option[String] =
+    if !isLocal(binding) || allowed.contains("*") then None
+    else
+      req.headers.get(CIString("Host")).map(_.head.value).filterNot { header =>
+        val name = hostnameOf(header)
+        LocalNames.contains(name) || allowed.exists(hostnameOf(_) == name)
       }
 
   /** Origin validation (spec: MUST validate; invalid Origin → 403). Explicitly allowed origins

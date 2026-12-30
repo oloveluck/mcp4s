@@ -9,6 +9,9 @@ protections the spec requires.
 - **DNS rebinding.** A server bound to localhost or `0.0.0.0` refuses requests whose `Host` or
   `Origin` is not local, with `403`. A web page in a browser on the same machine cannot be used to
   drive it. `HttpConfig.allowedOrigins` allows more origins.
+- **Your own host name.** For the same reason, a server on `0.0.0.0` that is reached as
+  `mcp.example.com` refuses every request until you name it:
+  `HttpConfig(allowedHosts = Set("mcp.example.com"))`.
 - **Web pages and WebSocket.** The WebSocket transport checks `Origin` by the same rule, because
   browsers let any page open a WebSocket to any host. `WebSocketConfig.allowedOrigins` allows more
   origins. It does not check `Host`.

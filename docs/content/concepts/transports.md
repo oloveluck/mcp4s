@@ -121,3 +121,13 @@ the client. It is generous by default, because a person or a model may be answer
 Retries are deliberately not built in. For HTTP, wrap the http4s `Client` you pass to the
 transport in `Retry` middleware. For WebSocket and stdio, acquire the connection `Resource`
 again.
+
+## Stopping a server
+
+Clients stay connected for as long as they run, so a server cannot wait for them to leave. When
+`HttpTransport.serve` or `WebSocketTransport.serve` is released, it lets running requests finish,
+then closes every connection. `shutdownTimeout` in `HttpConfig` and `WebSocketConfig` limits the
+wait (30 seconds by default); a handler that is still running after that is cancelled.
+
+If you mount `routes` in an Ember server of your own, Ember waits for idle connections too. Set
+its `withShutdownTimeout` to the longest delay you accept.
