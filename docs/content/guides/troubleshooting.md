@@ -33,6 +33,11 @@ val config = HttpConfig(allowedHosts = Set("mcp.example.com"))
 - **`Unsupported MCP-Protocol-Version`** (`400`). The client asked for a revision that mcp4s does
   not speak. [Version support](../project/version-support.md) lists those it does.
 
+## The server answers `413`
+
+The request is larger than `HttpConfig.maxRequestSize`, 4 MB by default. Raise it if your tools take
+large files as arguments, and count on Base64 making them a third larger.
+
 ## A stdio server does not connect
 
 - **Something else is written to stdout.** Stdout carries the protocol, so one `println` breaks
