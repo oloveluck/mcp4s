@@ -16,7 +16,7 @@
 
 package mcp4s.client.transport
 
-import cats.effect.{Async, Resource as CatsResource}
+import cats.effect.{Async, Deferred, Resource as CatsResource}
 import cats.effect.std.Queue
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -30,6 +30,8 @@ import mcp4s.protocol.*
 import mcp4s.protocol.Codecs.given
 import mcp4s.transport.{McpChannel, Timeouts}
 
+import scala.concurrent.duration.*
+
 /** Configuration for stdio-based MCP server connections. */
 final case class StdioTransportConfig(
     command: String,
@@ -40,13 +42,18 @@ final case class StdioTransportConfig(
     maxQueueSize: Int = 1024,
     timeouts: Timeouts = Timeouts.default,
     /** Protocol era to speak; by default discovered, falling back to an initialize session. */
-    protocol: ProtocolPreference = ProtocolPreference.default
+    protocol: ProtocolPreference = ProtocolPreference.default,
+    /** How long the server may take to end by itself, once its input is closed, before it is
+      * terminated.
+      */
+    shutdownTimeout: FiniteDuration = 2.seconds
 )
 
 /** Transport for communicating with MCP servers via standard input/output.
   *
   * Spawns the configured command and speaks newline-delimited JSON-RPC over its stdin/stdout;
-  * stderr lines are forwarded to this process's stderr.
+  * stderr lines are forwarded to this process's stderr. When the connection is released, the
+  * server's stdin is closed first, so that it can finish and clean up.
   */
 object StdioClientTransport:
 
@@ -55,7 +62,11 @@ object StdioClientTransport:
     new ClientTransport[F]:
       def open: CatsResource[F, McpChannel[F]] =
         for
-          outQueue <- CatsResource.eval(Queue.bounded[F, String](config.maxQueueSize))
+          outQueue <- CatsResource.eval(Queue.bounded[F, Option[String]](config.maxQueueSize))
+          received <- CatsResource.eval(
+            Queue.bounded[F, Option[JsonRpcMessage]](config.maxQueueSize)
+          )
+          closing <- CatsResource.eval(Deferred[F, Unit])
 
           process <- ProcessBuilder(config.command, config.args)
             .withWorkingDirectory(
@@ -78,34 +89,52 @@ object StdioClientTransport:
 
           // Pump outgoing lines into the process's stdin.
           _ <- Stream
-            .fromQueueUnterminated(outQueue)
+            .fromQueueNoneTerminated(outQueue)
             .map(_ + "\n")
             .through(fs2.text.utf8.encode)
             .through(process.stdin)
             .compile
             .drain
             .background
+
+          // Reads stdout for as long as the server runs, not just while the messages are wanted:
+          // cancelling the read, or leaving the pipe to fill up, would keep it from ending well.
+          _ <- messages(process.stdout)
+            .evalMap(m => received.offer(Some(m)).race(closing.get).void)
+            .onFinalize(received.offer(None).race(closing.get).void)
+            .compile
+            .drain
+            .background
+
+          _ <- CatsResource.onFinalize(
+            closing.complete(()) *> (outQueue.offer(None) *> process.exitValue.void)
+              .timeoutTo(config.shutdownTimeout, Async[F].unit)
+          )
         yield new McpChannel[F]:
           def send(message: JsonRpcMessage): F[Unit] =
-            outQueue.offer(message.asJson.noSpaces)
+            outQueue.offer(Some(message.asJson.noSpaces))
 
           def negotiated(protocolVersion: String): F[Unit] = Async[F].unit
 
           def toolsListed(tools: List[Tool]): F[Unit] = Async[F].unit
 
           def incoming: Stream[F, JsonRpcMessage] =
-            process.stdout
-              .through(fs2.text.utf8.decode)
-              .through(fs2.text.lines)
-              .filter(_.trim.nonEmpty)
-              .evalMapFilter { line =>
-                parse(line).flatMap(_.as[JsonRpcMessage]) match
-                  case Right(message) => Async[F].pure(Some(message))
-                  case Left(err)      =>
-                    Async[F]
-                      .delay(System.err.println(s"[MCP Client] Failed to parse message: $err"))
-                      .as(None)
-              }
+            Stream.fromQueueNoneTerminated(received)
+
+  /** The messages in the server's output. Lines that are none are reported and skipped. */
+  private def messages[F[_]: Async](stdout: Stream[F, Byte]): Stream[F, JsonRpcMessage] =
+    stdout
+      .through(fs2.text.utf8.decode)
+      .through(fs2.text.lines)
+      .filter(_.trim.nonEmpty)
+      .evalMapFilter { line =>
+        parse(line).flatMap(_.as[JsonRpcMessage]) match
+          case Right(message) => Async[F].pure(Some(message))
+          case Left(err)      =>
+            Async[F]
+              .delay(System.err.println(s"[MCP Client] Failed to parse message: $err"))
+              .as(None)
+      }
 
   /** Connect to an MCP server by spawning a process. */
   def connect[F[_]: Async: Processes](
