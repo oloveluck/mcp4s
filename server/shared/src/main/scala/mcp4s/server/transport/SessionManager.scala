@@ -98,7 +98,7 @@ object SessionManager:
   /** Create a SessionManager as a Resource with automatic cleanup loop.
     *
     * The cleanup loop runs in the background and removes expired sessions at the configured
-    * interval. The loop is cancelled when the resource is released.
+    * interval. Releasing the resource stops the loop and shuts down the remaining sessions.
     *
     * @param server
     *   The MCP server to create dispatchers for
@@ -113,7 +113,10 @@ object SessionManager:
   )(using Tracer[F]): CatsResource[F, SessionManager[F]] =
     val cleanupInterval = (config.timeout / 30).max(10.seconds).min(5.minutes)
     for
-      manager    <- CatsResource.eval(apply[F](server, config))
+      sessions <- CatsResource.make(Ref.of[F, Map[SessionId, HttpSession[F]]](Map.empty))(
+        _.getAndSet(Map.empty).flatMap(_.values.toList.traverse_(_.shutdown))
+      )
+      manager = new SessionManagerImpl(server, config, sessions)
       supervisor <- Supervisor[F]
       _          <- CatsResource.make(
         supervisor.supervise(cleanupLoop(manager, cleanupInterval))
