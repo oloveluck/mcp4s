@@ -4,9 +4,9 @@ ThisBuild / organizationName := "MCP4S Contributors"
 ThisBuild / startYear        := Some(2025)
 ThisBuild / licenses         := Seq(License.Apache2)
 ThisBuild / developers       := List(tlGitHubDev("oloveluck", "MCP4S Contributors"))
-ThisBuild / homepage         := Some(url("https://github.com/mcp4s/mcp4s"))
+ThisBuild / homepage         := Some(url("https://github.com/oloveluck/mcp4s"))
 ThisBuild / scmInfo          := Some(
-  ScmInfo(url("https://github.com/mcp4s/mcp4s"), "scm:git:git@github.com:mcp4s/mcp4s.git")
+  ScmInfo(url("https://github.com/oloveluck/mcp4s"), "scm:git:git@github.com:oloveluck/mcp4s.git")
 )
 
 val Scala3 = "3.9.0"
