@@ -18,6 +18,8 @@ protections the spec requires.
 - **Sessions.** Session ids are random UUIDs, and every request after `initialize` must carry
   one. Unknown ids get `404`. A session expires after `SessionConfig.timeout` without a
   request or an open stream, and the number of sessions is capped at `maxSessions`.
+- **Large requests.** An HTTP request of more than `HttpConfig.maxRequestSize` bytes (4 MB by
+  default) is refused with `413` before it fills the memory.
 - **Protocol version.** A request with an unsupported `MCP-Protocol-Version` header is refused
   with `400`.
 

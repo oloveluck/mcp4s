@@ -21,7 +21,7 @@ import cats.effect.{Async, Deferred, Ref, Resource as CatsResource}
 import cats.effect.std.Queue
 import cats.effect.syntax.spawn.*
 import cats.syntax.all.*
-import fs2.Stream
+import fs2.{Pull, Stream}
 import fs2.io.net.Network
 import com.comcast.ip4s.{host, port, Host, Port}
 import io.circe.*
@@ -41,6 +41,7 @@ import mcp4s.protocol.Codecs.given
 import mcp4s.server.*
 
 import scala.concurrent.duration.*
+import scala.util.control.NoStackTrace
 
 /** Streamable HTTP transport configuration.
   *
@@ -59,6 +60,9 @@ import scala.concurrent.duration.*
   *   authentication keeps web pages out.
   * @param keepAliveInterval
   *   how often an SSE comment is written to idle streams so intermediaries keep them open
+  * @param maxRequestSize
+  *   the most bytes a request's body may have. Larger ones are refused with 413 before they fill
+  *   the memory. Raise it for tools that take large files inline.
   */
 final case class HttpConfig(
     host: Host = host"0.0.0.0",
@@ -73,7 +77,8 @@ final case class HttpConfig(
     stateless: StatelessConfig = StatelessConfig.default,
     /** How long [[HttpTransport.serve]] lets running requests finish when it stops. */
     shutdownTimeout: FiniteDuration = 30.seconds,
-    allowedHosts: Set[String] = Set.empty
+    allowedHosts: Set[String] = Set.empty,
+    maxRequestSize: Long = 4L * 1024 * 1024
 )
 
 object HttpConfig:
@@ -117,6 +122,8 @@ object HttpTransport:
 
   private val SessionHeaderName         = CIString("Mcp-Session-Id")
   private val ProtocolVersionHeaderName = CIString("MCP-Protocol-Version")
+
+  private object RequestTooLarge extends NoStackTrace
 
   /** JSON-RPC error code for invalid session */
   private val InvalidSessionErrorCode = -32000
@@ -299,7 +306,16 @@ object HttpTransport:
     // === POST ===
 
     private def handlePost(req: Request[F], span: Span[F]): F[Response[F]] =
-      req.as[Json].attempt.flatMap {
+      limited(req).as[Json].attempt.flatMap {
+        case Left(RequestTooLarge) =>
+          PayloadTooLarge(
+            errorBody(
+              RequestId.NullId,
+              JsonRpcError.invalidRequest(
+                s"Request larger than HttpConfig.maxRequestSize (${config.maxRequestSize} bytes)"
+              )
+            )
+          )
         case Left(err) =>
           BadRequest(errorBody(RequestId.NullId, JsonRpcError.parseError(err.getMessage)))
         case Right(json) =>
@@ -318,6 +334,27 @@ object HttpTransport:
                       dispatch(req, session, message, span).map(withSessionHeader(session))
                   }
       }
+
+    /** `req`, whose body fails with [[RequestTooLarge]] instead of exceeding the limit.
+      *
+      * Many clients read the answer only once they have sent everything, and would see a broken
+      * connection instead. So some of what is over the limit is still read, but not kept.
+      */
+    private def limited(req: Request[F]): Request[F] =
+      val tooLarge = Stream.raiseError[F](RequestTooLarge)
+      val max      = config.maxRequestSize
+      val discard  = max * 10
+      if req.contentLength.exists(_ > max + discard) then req.withBodyStream(tooLarge)
+      else
+        // A chunked body does not say how large it is.
+        def go(body: Stream[F, Byte], left: Long): Pull[F, Byte, Unit] =
+          body.pull.uncons.flatMap {
+            case Some((chunk, rest)) =>
+              if chunk.size > left then (rest.take(discard).drain ++ tooLarge).pull.echo
+              else Pull.output(chunk) >> go(rest, left - chunk.size)
+            case None => Pull.done
+          }
+        req.withBodyStream(go(req.body, max).stream)
 
     /** Find (or, for `initialize`, create) the session a POST belongs to. */
     private def resolveSession(
