@@ -16,7 +16,7 @@
 
 package mcp4s.client
 
-import cats.effect.{Async, Ref, Resource}
+import cats.effect.{Async, Deferred, Fiber, Ref, Resource}
 import cats.effect.std.{Queue, Supervisor}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -45,8 +45,8 @@ import mcp4s.transport.{McpChannel, Timeouts}
   *
   * The client's handlers never hold up or end the receive loop: server-initiated requests run
   * concurrently, notifications are handled one at a time in arrival order beside the loop, and an
-  * error in either is reported on stderr. Progress callbacks run in the loop, so that all of a
-  * request's progress is seen before its result.
+  * error in either is reported on stderr. A request the server cancels stops its handler. Progress
+  * callbacks run in the loop, so that all of a request's progress is seen before its result.
   */
 private[client] object ConnectionRunner:
 
@@ -81,25 +81,60 @@ private[client] object ConnectionRunner:
         .compile
         .drain
         .background
+      answering <- Resource.eval(
+        Ref.of[F, Map[RequestId, Fiber[F, Throwable, Unit]]](Map.empty)
+      )
       onRequest = (req: JsonRpcRequest) =>
-        requests
-          .supervise(
-            reportErrors(s"answering ${req.method}")(
-              dispatcher.dispatch(req).flatMap(_.traverse_(channel.send))
+        val answer = reportErrors(s"answering ${req.method}")(
+          dispatcher.dispatch(req).flatMap(_.traverse_(channel.send))
+        )
+        Async[F].uncancelable { _ =>
+          for
+            // The handler waits until it is registered, or a cancellation could miss it.
+            registered <- Deferred[F, Unit]
+            fiber      <- requests.supervise(
+              (registered.get *> answer).guarantee(answering.update(_ - req.id))
             )
-          )
-          .void
+            _ <- answering.update(_ + (req.id -> fiber))
+            _ <- registered.complete(())
+          yield ()
+        }
+      // Does not wait for the handler to clean up: that must not hold up the receive loop.
+      onCancelled = (id: RequestId) =>
+        answering
+          .modify(m => (m - id, m.get(id)))
+          .flatMap(_.traverse_(fiber => requests.supervise(fiber.cancel)))
+      onMessage = (notification: JsonRpcNotification) =>
+        notification.method match
+          case McpMethod.Cancelled =>
+            notification.params
+              .flatMap(_.as[CancelledParams].toOption)
+              .traverse_(cancelled => onCancelled(cancelled.requestId))
+          case _ => notifications.offer(notification)
 
       // Drain the channel for the lifetime of the connection.
       _ <- channel.incoming
-        .evalMap(route(_, correlator, onRequest, notifications.offer, progressHandlers, listeners))
+        .evalMap(route(_, correlator, onRequest, onMessage, progressHandlers, listeners))
         .compile
         .drain
         .guarantee(cleanup)
         .background
 
       sendRequest = (req: JsonRpcRequest) =>
-        correlator.request(req.id, timeouts.request)(channel.send(req))
+        // Spec: `initialize` MUST NOT be cancelled.
+        val giveUp =
+          if req.method == McpMethod.Initialize then Async[F].unit
+          else
+            val cancelled = CancelledParams(req.id, Some("Request timed out"))
+            // In the background: a server that does not answer may not take this either.
+            requests
+              .supervise(
+                channel
+                  .send(JsonRpcNotification(McpMethod.Cancelled, Some(cancelled.asJson)))
+                  .attempt
+              )
+              .void
+        correlator.request(req.id, timeouts.request, giveUp)(channel.send(req))
       sendNotification = (notif: JsonRpcNotification) => channel.send(notif)
       links            = Links(
         client,

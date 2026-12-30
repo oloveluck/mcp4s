@@ -28,7 +28,7 @@ import mcp4s.protocol.*
 import mcp4s.protocol.Codecs.given
 import mcp4s.server.{Dispatcher, ElicitationRequester, SamplingRequester, Server, ToolContext}
 
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.*
 
 /** Where a transport delivers server-to-client messages.
   *
@@ -154,6 +154,9 @@ private[transport] object ServerSession:
         .start
     yield new ServerSession(dispatcher, correlator, changes)
 
+  /** How long to try to tell a client that its answer is no longer needed. */
+  private val GiveUpTimeout: FiniteDuration = 10.seconds
+
   /** A tool context bound to one outbound channel. */
   private def toolContext[F[_]](
       dispatcher: Dispatcher[F],
@@ -169,9 +172,20 @@ private[transport] object ServerSession:
 
     def request[A: Decoder](method: String, params: Json): F[A] =
       for
-        id   <- newRequestId
-        json <- correlator.request(id, requestTimeout):
-          send(JsonRpcRequest(id, method, Some(params)))
+        id <- newRequestId
+        // The client may be asking a person, who need not answer any more. In the background: a
+        // client that is gone may not take the message.
+        giveUp = (reason: String) =>
+          send(
+            JsonRpcNotification(
+              McpMethod.Cancelled,
+              Some(CancelledParams(id, Some(reason)).asJson)
+            )
+          ).timeout(GiveUpTimeout).attempt.start.void
+        json <- correlator
+          .request(id, requestTimeout, giveUp("Request timed out")):
+            send(JsonRpcRequest(id, method, Some(params)))
+          .onCancel(giveUp("No longer needed"))
         decoded <- json.as[A].liftTo[F]
       yield decoded
 
