@@ -16,7 +16,7 @@
 
 package mcp4s.client
 
-import cats.effect.{Async, Deferred, Fiber, Ref, Resource}
+import cats.effect.{Async, Deferred, Fiber, Poll, Ref, Resource}
 import cats.effect.std.{Queue, Supervisor}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -30,6 +30,9 @@ import mcp4s.protocol.*
 import mcp4s.protocol.Codecs.given
 import mcp4s.transport.{McpChannel, Timeouts}
 
+import scala.concurrent.duration.FiniteDuration
+import scala.util.control.NoStackTrace
+
 /** The single shared engine behind every client transport.
   *
   * Given an open [[McpChannel]], this:
@@ -40,7 +43,8 @@ import mcp4s.transport.{McpChannel, Timeouts}
   *     subscription id to that `subscriptions/listen` stream, and every notification to the
   *     client's [[McpClient.onNotification]],
   *   - opens the connection in the era the [[ProtocolPreference]] asks for: `server/discover` for
-  *     the stateless protocol (2026-07-28), or the `initialize` handshake, and
+  *     the stateless protocol (2026-07-28), or the `initialize` handshake. A server that ends the
+  *     connection over the unknown `server/discover` is connected to again, with the handshake, and
   *   - fails all in-flight and later requests once the connection closes.
   *
   * The client's handlers never hold up or end the receive loop: server-initiated requests run
@@ -59,6 +63,25 @@ private[client] object ConnectionRunner:
       tracer: Tracer[F],
       preference: ProtocolPreference = ProtocolPreference.default
   ): Resource[F, McpConnection[F]] =
+    def attempt(poll: Poll[F], preference: ProtocolPreference) =
+      poll(connect(client, transport, timeouts, tracer, preference).allocatedCase)
+    // The failed attempt is released before the next one starts.
+    Resource.applyFull { poll =>
+      attempt(poll, preference).recoverWith { case ProbeRefused(_) =>
+        attempt(poll, ProtocolPreference.Legacy)
+      }
+    }
+
+  /** The server closed the connection while it was asked which protocol it speaks. */
+  final private case class ProbeRefused(cause: Throwable) extends Exception(cause) with NoStackTrace
+
+  private def connect[F[_]: Async](
+      client: McpClient[F],
+      transport: ClientTransport[F],
+      timeouts: Timeouts,
+      tracer: Tracer[F],
+      preference: ProtocolPreference
+  ): Resource[F, McpConnection[F]] =
     for
       channel          <- transport.open
       correlator       <- Resource.eval(RequestCorrelator[F])
@@ -70,6 +93,7 @@ private[client] object ConnectionRunner:
         Ref.of[F, Map[RequestId, Queue[F, Option[JsonRpcMessage]]]](Map.empty)
       )
 
+      closed <- Resource.eval(Deferred[F, Unit])
       cleanup = correlator.close(JsonRpcError(-32000, "Connection closed", None))
 
       requests <- Supervisor[F]
@@ -117,13 +141,15 @@ private[client] object ConnectionRunner:
         .evalMap(route(_, correlator, onRequest, onMessage, progressHandlers, listeners))
         .compile
         .drain
-        .guarantee(cleanup)
+        .guarantee(closed.complete(()) *> cleanup)
         .background
 
       sendRequest = (req: JsonRpcRequest) =>
-        // Spec: `initialize` MUST NOT be cancelled.
+        // Spec: `initialize` MUST NOT be cancelled. A server that ignores `server/discover` knows
+        // no notification before `initialize` either.
         val giveUp =
-          if req.method == McpMethod.Initialize then Async[F].unit
+          if req.method == McpMethod.Initialize || req.method == McpMethod.ServerDiscover then
+            Async[F].unit
           else
             val cancelled = CancelledParams(req.id, Some("Request timed out"))
             // In the background: a server that does not answer may not take this either.
@@ -150,7 +176,7 @@ private[client] object ConnectionRunner:
       connection <- Resource.eval(
         Async[F]
           .timeoutTo(
-            open(links, preference),
+            open(links, preference, timeouts.init / 2, closed.tryGet.map(_.isDefined)),
             timeouts.init,
             cleanup *> Async[F].raiseError(
               McpError.InternalError(s"MCP initialization timed out after ${timeouts.init}")
@@ -221,10 +247,18 @@ private[client] object ConnectionRunner:
       F.delay(System.err.println(s"[MCP Client] error while $doing: ${McpError.describe(err)}"))
     }
 
-  /** Open the connection in the era `preference` asks for. */
+  /** Open the connection in the era `preference` asks for.
+    *
+    * @param probeTimeout
+    *   how long an unknown server may take to answer `server/discover`
+    * @param closed
+    *   whether the server has ended the connection
+    */
   private def open[F[_]: Async](
       links: Links[F],
-      preference: ProtocolPreference
+      preference: ProtocolPreference,
+      probeTimeout: FiniteDuration,
+      closed: F[Boolean]
   ): F[McpConnection[F]] =
     preference match
       case ProtocolPreference.Legacy             => initialize(links)
@@ -238,11 +272,17 @@ private[client] object ConnectionRunner:
         }
       case ProtocolPreference.Auto =>
         // A server that does not speak 2026-07-28 rejects server/discover (no session, unknown
-        // method, or no mutual version): open an initialize session instead.
-        discover(links, McpVersion.Latest).attempt.flatMap {
-          case Right(Some(connection)) => Async[F].pure(connection)
-          case _                       => initialize(links)
-        }
+        // method, or no mutual version) or ignores it: open an initialize session instead.
+        discover(links, McpVersion.Latest)
+          .timeout(probeTimeout)
+          .attempt
+          .flatMap {
+            case Right(Some(connection)) => Async[F].pure(connection)
+            case _                       => initialize(links)
+          }
+          .handleErrorWith(err =>
+            closed.flatMap(gone => Async[F].raiseError(if gone then ProbeRefused(err) else err))
+          )
 
   /** `server/discover` with `version`, renegotiating once on -32022. `None` when the server offers
     * no stateless version this client supports.

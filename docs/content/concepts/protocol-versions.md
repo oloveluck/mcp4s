@@ -91,7 +91,10 @@ receive them through any open `subscriptions/listen` stream whose filter asks fo
 Each client transport config takes a `protocol: ProtocolPreference`:
 
 - `Auto`, the default, sends `server/discover` and uses 2026-07-28 when the server offers it. If
-  the server rejects the request, the client opens an `initialize` session instead.
+  the server rejects the request, the client opens an `initialize` session instead. It does the
+  same, on a new connection, if the server hangs up, and if there is no answer within half of
+  `Timeouts.init` (15 seconds by default). Choose `Legacy` for a server that ignores the request,
+  so that connecting does not have to wait.
 - `Legacy` always opens a session. Use it if you rely on `resources/subscribe`,
   `logging/setLevel` or the 2025-11-25 form of tasks.
 - `Stateless(version)` speaks only 2026-07-28, and fails to connect otherwise.
