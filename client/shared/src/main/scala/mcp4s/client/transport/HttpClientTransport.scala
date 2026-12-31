@@ -373,13 +373,18 @@ object HttpClientTransport:
               case Some(values) => sessionIdRef.update(_.orElse(Some(values.head.value)))
               case None         => F.unit
 
+          // The error in a response is about the request it answers, whatever id it carries: servers
+          // that refuse a request unread send none, or (Python SDK 1.x) "server-error".
+          def refused(error: JsonRpcError) = inbox.offer(JsonRpcErrorResponse(requestId, error))
+
           val consume =
             if isSse(resp) then readUntilAnswered(requestId, resp)
             else
               resp.asJson.flatMap { json =>
                 json.as[JsonRpcMessage] match
-                  case Right(message) => inbox.offer(message).as(answered)
-                  case Left(err)      =>
+                  case Right(JsonRpcErrorResponse(_, error)) => refused(error).as(answered)
+                  case Right(message)                        => inbox.offer(message).as(answered)
+                  case Left(err)                             =>
                     F.raiseError[Option[Cut]](
                       McpError.InternalError(s"Failed to parse response: ${err.getMessage}")
                     )
@@ -396,14 +401,8 @@ object HttpClientTransport:
                 body.toOption.flatMap(b =>
                   io.circe.parser.parse(b).flatMap(_.as[JsonRpcErrorResponse]).toOption
                 ) match
-                  case Some(err) =>
-                    inbox.offer(
-                      JsonRpcErrorResponse(
-                        if err.id == RequestId.NullId then requestId else err.id,
-                        err.error
-                      )
-                    )
-                  case None => checkStatus(resp.withEntity(body.getOrElse("")))
+                  case Some(err) => refused(err.error)
+                  case None      => checkStatus(resp.withEntity(body.getOrElse("")))
               }
               .as(answered)
         }
