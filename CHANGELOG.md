@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased
+## 0.5.1 - 2026-12-31
+
+Fixes for servers and clients in production and for working with other MCP implementations. The
+client and server were tested against the official TypeScript and Python SDKs.
+
+**Upgrading from 0.5.0.** Some fixes change the API or a default, so recompile, including
+libraries built on 0.5.0, and check these:
+
+- `ToolChoice.Specific`, the `result` of `ElicitationCompleteParams` and
+  `RequestCorrelator.requestUntimed` are gone.
+- Patterns that list every field of `ToolResult`, `ResourceContent`, `ResourceLinkContent` or
+  `ResourceContentRef` need the new fields, and matches on `SamplingContent` a case for
+  `SamplingContents`.
+- Your own implementation of `McpConnection` needs `readResourceContents`.
+- A sealed type with a case that has a field named `type` no longer derives a `Schema`.
+- `callTool` returns wrong arguments as a result with `isError` instead of raising `-32602`.
+- HTTP requests are limited to 4 MB, and WebSocket servers refuse web pages from other hosts.
 
 ### Added
 
