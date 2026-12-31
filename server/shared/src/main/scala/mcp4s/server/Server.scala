@@ -16,7 +16,7 @@
 
 package mcp4s.server
 
-import cats.Semigroup
+import cats.{Functor, Semigroup}
 import cats.effect.Concurrent
 import cats.syntax.all.*
 import fs2.Stream
@@ -70,6 +70,12 @@ trait Server[F[_]]:
 
   /** Read a resource by URI */
   def readResource(uri: String): F[ResourceContent]
+
+  /** Everything a resource holds, which is what clients receive. The same as [[readResource]] but
+    * for a resource with several contents.
+    */
+  def readResourceContents(uri: String)(using Functor[F]): F[List[ResourceContent]] =
+    readResource(uri).map(List(_))
 
   // === Prompt Methods ===
 
@@ -275,6 +281,11 @@ final private class ComposedServer[F[_]: Concurrent](
       right.readResource(uri)
     }
 
+  override def readResourceContents(uri: String)(using Functor[F]): F[List[ResourceContent]] =
+    left.readResourceContents(uri).recoverWith { case McpError.ResourceNotFound(_) =>
+      right.readResourceContents(uri)
+    }
+
   def listPrompts: F[List[Prompt]] =
     for
       leftPrompts  <- left.listPrompts
@@ -404,6 +415,11 @@ final private class DeclarativeServer[F[_]: Concurrent](
       .getOrElseF(
         Concurrent[F].raiseError(McpError.ResourceNotFound(uri))
       )
+
+  override def readResourceContents(uri: String)(using Functor[F]): F[List[ResourceContent]] =
+    resources
+      .readAll(uri)
+      .getOrElseF(Concurrent[F].raiseError(McpError.ResourceNotFound(uri)))
 
   def listPrompts: F[List[Prompt]] = prompts.list
 

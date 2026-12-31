@@ -256,6 +256,20 @@ object dsl:
     ): Resources[F] =
       Resources.template[F](pattern, name, description)(handler)
 
+    /** Create a resource that holds several contents, each with a URI of its own.
+      *
+      * Example:
+      * {{{
+      * val notes = Resource.collection[IO]("notes://all", "All notes") {
+      *   loadNotes.map(_.map(n => ResourceContent.text(s"notes://${n.id}", n.text)))
+      * }
+      * }}}
+      */
+    def collection[F[_]: Concurrent](uri: String, name: String)(
+        contents: => F[List[ResourceContent]]
+    ): Resources[F] =
+      Resources.collection[F](mcp4s.protocol.Resource(uri, name))(contents)
+
     /** Create a resource with a handler function. */
     def handler[F[_]: Concurrent](uri: String, name: String, mimeType: String = "text/plain")(
         handler: String => F[ResourceContent]

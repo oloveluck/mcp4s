@@ -433,9 +433,9 @@ object Dispatcher:
 
     private def handleResourcesRead(params: Json): F[Json] =
       for
-        uri     <- uriParam(params)
-        content <- server.readResource(uri)
-      yield Json.obj("contents" -> List(content).asJson)
+        uri      <- uriParam(params)
+        contents <- server.readResourceContents(uri)
+      yield Json.obj("contents" -> contents.asJson)
 
     private def handlePromptsGet(reqId: RequestId, params: Json): F[Json] =
       for
