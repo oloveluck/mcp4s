@@ -4,6 +4,9 @@
 
 ### Added
 
+- `McpConnection.readResourceContents` returns everything a resource holds, and
+  `Resource.collection` serves a resource with several contents. `readResource` returns the first,
+  as before, and used to drop the others silently.
 - `ctx.progress` takes an optional message for the user.
 - `ToolResult`, `ResourceContent`, `ResourceLinkContent` and `ResourceContentRef` have a `_meta`,
   and `ResourceContentRef` has a `blob` for embedded binary files.
@@ -68,6 +71,14 @@
 
 ### Fixed
 
+- **The client could not connect over HTTP to servers built on the Python SDK 1.x** with its default
+  settings: it waited for 30 seconds and failed. Those servers refuse `server/discover` under an id
+  of their own.
+- **The client could not connect to older stdio servers that exit or stay silent when they get an
+  unknown request.** It now starts the server again, or tries `initialize` after half of
+  `Timeouts.init`.
+- **A prompt could not ask for input in a 2025 session.** `ctx.inputs`, sampling, elicitation and
+  progress worked there only in tools.
 - **`listPrompts` failed on servers that leave out a prompt's `arguments` or an argument's
   `required`**, which the spec allows.
 - **`listTools` failed when one tool's schema used an unusual form**, such as
