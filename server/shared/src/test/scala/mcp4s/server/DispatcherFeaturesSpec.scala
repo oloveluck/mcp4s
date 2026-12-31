@@ -19,6 +19,7 @@ package mcp4s.server
 import scala.concurrent.duration.*
 
 import cats.effect.{Deferred, IO}
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import io.circe.*
 import io.circe.syntax.*
@@ -312,6 +313,34 @@ class DispatcherFeaturesSpec extends CatsEffectSuite:
       waited <- tasks.result(task.taskId).attempt.timeout(5.seconds)
       _      <- stopped.get.timeout(5.seconds)
     yield assert(waited.isLeft, waited)
+  }
+
+  // Timers do not fire at the exact millisecond, so one wait says little.
+  test("many tasks waited for at once all expire") {
+    List
+      .range(0, 1000)
+      .parTraverseN(20) { i =>
+        for
+          tasks  <- TaskRegistry[IO](Dispatcher.TaskConfig.default)
+          task   <- tasks.create(ttl = Some(5L + i % 40))(IO.never[TaskRegistry.Settled])
+          waiter <- tasks.result(task.taskId).attempt.start
+          ended  <- IO.race(waiter.join, IO.sleep(2.seconds))
+        yield ended.isLeft
+      }
+      .map(ended => assertEquals(ended.count(identity), 1000))
+  }
+
+  test("a task with the largest possible ttl can be waited for") {
+    for
+      tasks  <- TaskRegistry[IO](Dispatcher.TaskConfig.default)
+      finish <- Deferred[IO, Unit]
+      task   <- tasks.create(ttl = Some(Long.MaxValue))(
+        finish.get.as(TaskRegistry.Settled(TaskStatus.Completed, Right(Json.True)))
+      )
+      waiter <- tasks.result(task.taskId).start
+      _      <- finish.complete(())
+      result <- waiter.joinWithNever.timeout(5.seconds)
+    yield assertEquals(result, Json.True)
   }
 
   test("close cancels running tasks") {

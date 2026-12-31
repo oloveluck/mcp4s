@@ -95,6 +95,8 @@ libraries built on 0.5.0, and check these:
   `Timeouts.init`.
 - **A prompt could not ask for input in a 2025 session.** `ctx.inputs`, sampling, elicitation and
   progress worked there only in tools.
+- **Waiting for the result of a 2025-11-25 task could hang after its TTL ran out**, now and then, on
+  JS above all. A very large TTL could also make the wait fail.
 - **`listPrompts` failed on servers that leave out a prompt's `arguments` or an argument's
   `required`**, which the spec allows.
 - **`listTools` failed when one tool's schema used an unusual form**, such as
