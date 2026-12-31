@@ -114,14 +114,21 @@ final private[server] class TaskRegistry[F[_]](
           e.outcome.complete(Left(JsonRpcError.internalError("Session closed"))).void
       })
 
-  /** Nothing else may touch the table before the TTL runs out, so the waiter expires the task. */
+  /** Nothing else may touch the table before the TTL runs out, so the waiter expires the task. It
+    * looks again until the task is gone: a timer can fire a little early by the wall clock, which
+    * the TTL is measured with, and that clock can be set back.
+    */
   private def awaitOutcome(e: Entry[F]): F[Either[JsonRpcError, Json]] =
     e.task.ttl match
       case None      => e.outcome.get
       case Some(ttl) =>
         F.realTime.flatMap { now =>
-          val left = (e.createdAtMillis + ttl - now.toMillis + 1).max(0L).millis
-          e.outcome.get.timeoutTo(left, F.realTime.flatMap(pruneExpired) *> e.outcome.get)
+          val left =
+            (ttl - (now.toMillis - e.createdAtMillis)).max(0L).min(MaxWait.toMillis - 1) + 1
+          F.race(e.outcome.get, F.sleep(left.millis)).flatMap {
+            case Left(outcome) => outcome.pure[F]
+            case Right(_)      => F.realTime.flatMap(pruneExpired) *> awaitOutcome(e)
+          }
         }
 
   private def entry(id: String): F[Entry[F]] =
@@ -174,6 +181,9 @@ final private[server] class TaskRegistry[F[_]](
       })
 
 private[server] object TaskRegistry:
+
+  /** The longest a waiter sleeps before it looks at the clock again; clients choose the TTL. */
+  private val MaxWait: FiniteDuration = 1.hour
 
   /** @param newId
     *   draws task ids; by default they are unique but predictable
