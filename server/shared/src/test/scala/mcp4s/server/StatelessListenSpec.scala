@@ -117,7 +117,9 @@ class StatelessListenSpec extends CatsEffectSuite:
               .toList
               .start
             _ <- open.get
-            _ <- changes.publish1(ListChange.Tools).replicateA_(2000).timeout(5.seconds)
+            // More changes than are buffered on the way. The limit is only to fail on a hang: on JS all
+            // suites share one thread, so each change can take a while.
+            _ <- changes.publish1(ListChange.Tools).replicateA_(500).timeout(20.seconds)
             // A change made now still reaches a client that is reading.
             reading <- subscribe(handler)
             _       <- reading
@@ -129,9 +131,9 @@ class StatelessListenSpec extends CatsEffectSuite:
               .take(2)
               .compile
               .drain
-              .timeout(5.seconds)
+              .timeout(20.seconds)
             _       <- resume.complete(())
-            methods <- late.joinWithNever.timeout(5.seconds)
+            methods <- late.joinWithNever.timeout(20.seconds)
           yield assertEquals(
             methods,
             List(McpMethod.SubscriptionsAcknowledged, ListChange.Tools.notificationMethod)
