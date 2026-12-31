@@ -74,6 +74,9 @@ After the handshake, `conn.serverInfo`, `conn.serverCapabilities`, `conn.protoco
 capabilities for you. Every call can be cancelled: cancelling its fiber sends
 `notifications/cancelled` to the server.
 
+A resource usually holds one content, which `readResource` returns. For a collection, such as a
+directory of files, `conn.readResourceContents(uri)` returns all of them.
+
 A result with `isError` set is a *tool* failure that the model may react to, so it is returned,
 not raised. Protocol failures are raised as `McpError`. Connection failures are raised as
 whatever the transport threw. See [Errors](../reference/errors.md).

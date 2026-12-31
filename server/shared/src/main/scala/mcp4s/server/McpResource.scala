@@ -16,7 +16,7 @@
 
 package mcp4s.server
 
-import cats.{Applicative, Semigroup}
+import cats.{Applicative, Functor, Semigroup}
 import cats.data.OptionT
 import cats.effect.Concurrent
 import cats.syntax.all.*
@@ -49,6 +49,12 @@ trait Resources[F[_]]:
   /** Read a resource by URI, returning None if not handled */
   def read(uri: String): OptionT[F, ResourceContent]
 
+  /** Everything the resource holds: usually just what [[read]] returns, but a collection can hold
+    * several contents, each with a URI of its own.
+    */
+  def readAll(uri: String)(using Functor[F]): OptionT[F, List[ResourceContent]] =
+    read(uri).map(List(_))
+
   /** Stream of URIs that have changed. Empty for static resources. */
   def changes: Stream[F, String]
 
@@ -65,7 +71,7 @@ trait Resources[F[_]]:
     * scanning the composition chain — any template or dynamic instance in a composition falls back
     * to the first-match-wins `orElse` chain.
     */
-  private[server] def exactReads: Option[Map[String, String => F[ResourceContent]]] = None
+  private[server] def exactReads: Option[Map[String, String => F[List[ResourceContent]]]] = None
 
 object Resources:
 
@@ -105,10 +111,12 @@ object Resources:
           xUris = xTemplates.map(_.uriTemplate).toSet
         yield xTemplates ++ yTemplates.filterNot(t => xUris.contains(t.uriTemplate))
 
-      def read(uri: String): OptionT[F, ResourceContent] =
+      def read(uri: String): OptionT[F, ResourceContent] = readAll(uri).subflatMap(_.headOption)
+
+      override def readAll(uri: String)(using Functor[F]): OptionT[F, List[ResourceContent]] =
         exactReads match
           case Some(table) => OptionT(table.get(uri).traverse(h => h(uri)))
-          case None        => x.read(uri).orElse(y.read(uri))
+          case None        => x.readAll(uri).orElse(y.readAll(uri))
 
       def changes: Stream[F, String] =
         x.changes.merge(y.changes)
@@ -117,6 +125,19 @@ object Resources:
   given [F[_]: Concurrent]: Semigroup[Resources[F]] with
     def combine(x: Resources[F], y: Resources[F]): Resources[F] =
       Resources.combine(x, y)
+
+  /** Create a resource that holds several contents, such as the files of a directory. */
+  def collection[F[_]: Concurrent](resource: Resource)(
+      handler: => F[List[ResourceContent]]
+  ): Resources[F] =
+    new Resources[F]:
+      def list: F[List[Resource]]                        = Applicative[F].pure(List(resource))
+      def listTemplates: F[List[ResourceTemplate]]       = Applicative[F].pure(Nil)
+      override private[server] val exactReads            = Some(Map(resource.uri -> (_ => handler)))
+      def read(uri: String): OptionT[F, ResourceContent] = readAll(uri).subflatMap(_.headOption)
+      override def readAll(uri: String)(using Functor[F]): OptionT[F, List[ResourceContent]] =
+        OptionT.whenF(uri == resource.uri)(handler)
+      def changes: Stream[F, String] = Stream.empty
 
   /** Create a template resource that matches URI patterns.
     *
@@ -193,9 +214,9 @@ private[server] object McpResource:
       handler: String => F[ResourceContent]
   ): Resources[F] =
     new Resources[F]:
-      def list: F[List[Resource]]                        = Applicative[F].pure(List(resource))
-      def listTemplates: F[List[ResourceTemplate]]       = Applicative[F].pure(Nil)
-      override private[server] val exactReads            = Some(Map(resource.uri -> handler))
+      def list: F[List[Resource]]                  = Applicative[F].pure(List(resource))
+      def listTemplates: F[List[ResourceTemplate]] = Applicative[F].pure(Nil)
+      override private[server] val exactReads = Some(Map(resource.uri -> (handler(_).map(List(_)))))
       def read(uri: String): OptionT[F, ResourceContent] =
         if uri == resource.uri then OptionT.liftF(handler(uri))
         else OptionT.none[F, ResourceContent]
@@ -224,8 +245,8 @@ private[server] object McpResource:
     new Resources[F]:
       private val resource        = Resource(uri, name, mimeType = Some("text/plain"))
       def list: F[List[Resource]] = Applicative[F].pure(List(resource))
-      def listTemplates: F[List[ResourceTemplate]]          = Applicative[F].pure(Nil)
-      override private[server] val exactReads               = Some(Map(uri -> readHandler))
+      def listTemplates: F[List[ResourceTemplate]] = Applicative[F].pure(Nil)
+      override private[server] val exactReads      = Some(Map(uri -> (readHandler(_).map(List(_)))))
       def read(reqUri: String): OptionT[F, ResourceContent] =
         if reqUri == uri then OptionT.liftF(readHandler(reqUri))
         else OptionT.none[F, ResourceContent]

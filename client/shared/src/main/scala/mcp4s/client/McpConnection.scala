@@ -141,12 +141,18 @@ trait McpConnection[F[_]]:
   /** List all resource templates, automatically following pagination. */
   def listAllResourceTemplates: F[List[ResourceTemplate]]
 
-  /** Read a resource by URI.
+  /** Read a resource by URI. For a resource with several contents this is the first;
+    * [[readResourceContents]] returns them all.
     *
     * Requests are cancellable via fiber cancellation - the library automatically sends a
     * cancellation notification to the server when the fiber is cancelled.
     */
   def readResource(uri: String): F[ResourceContent]
+
+  /** Read everything a resource holds: usually one content, but a collection, such as a directory,
+    * may hold any number, each with a URI of its own.
+    */
+  def readResourceContents(uri: String): F[List[ResourceContent]]
 
   /** Subscribe to `notifications/resources/updated` for a resource. Updates are delivered to the
     * client's notification handler (see `McpClientBuilder.withNotifications`).
@@ -551,13 +557,13 @@ object McpConnection:
     def listAllResourceTemplates: F[List[ResourceTemplate]] = paginate(listResourceTemplates)
 
     def readResource(uri: String): F[ResourceContent] =
+      readResourceContents(uri).flatMap(_.headOption.liftTo[F](McpError.ResourceNotFound(uri)))
+
+    def readResourceContents(uri: String): F[List[ResourceContent]] =
       request(
         McpMethod.ResourcesRead,
         Json.obj("uri" -> Json.fromString(uri)),
-        _.hcursor.get[List[ResourceContent]]("contents").liftTo[F].flatMap {
-          case head :: _ => Concurrent[F].pure(head)
-          case Nil       => Concurrent[F].raiseError(McpError.ResourceNotFound(uri))
-        }
+        _.hcursor.get[List[ResourceContent]]("contents").liftTo[F]
       )
 
     private def legacyOnly(method: String, alternative: String): F[Unit] =

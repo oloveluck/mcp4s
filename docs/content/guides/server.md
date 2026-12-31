@@ -86,13 +86,19 @@ val config =
     IO.pure(text(uri, "{}"))
   }
 
-val resources = readme |+| users |+| config
+val logs = Resource.collection[IO]("logs://today", "Today's logs")(
+  IO.pure(List(text("logs://today/app", "started"), text("logs://today/db", "ready")))
+)
+
+val resources = readme |+| users |+| config |+| logs
 ```
 
 The pattern is an [RFC 6570](https://www.rfc-editor.org/rfc/rfc6570) template. `{id}` stands for one
 path segment, `{+path}` for a path with slashes, and `{?q,limit}` for an optional query. If you
 read files for a `{+path}`, check that the result is still inside your directory: a client can ask
 for `../`.
+
+A collection answers one read with several contents, each with a URI of its own.
 
 A subscribable resource makes the server advertise `resources.subscribe`. Clients that subscribe
 to its URI receive `notifications/resources/updated` whenever the change stream emits. The stream

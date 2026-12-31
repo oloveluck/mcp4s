@@ -181,8 +181,8 @@ final class StatelessHandler[F[_]] private (
             params.hcursor
               .get[String]("uri")
               .liftTo[F]
-              .flatMap(server.readResource)
-              .map(c => complete(Json.obj("contents" -> List(c).asJson), cacheable = true))
+              .flatMap(server.readResourceContents(_))
+              .map(c => complete(Json.obj("contents" -> c.asJson), cacheable = true))
         )
 
       case McpMethod.PromptsList =>
