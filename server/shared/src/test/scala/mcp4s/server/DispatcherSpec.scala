@@ -506,6 +506,47 @@ class DispatcherSpec extends CatsEffectSuite:
       assertEquals(notifications.map(_._2), List(0.0, 50.0, 100.0))
   }
 
+  test("prompts/get gives the prompt a context, as tools/call does") {
+    import mcp4s.server.dsl.{Prompt as PromptDsl, handleWith}
+    val server = McpServer[IO](ServerInfo("prompts", "1.0.0"))
+      .withPrompts(PromptDsl("asking").handleWith[IO] { (_, ctx) =>
+        ctx.progress(1, Some(2)) *>
+          ctx.inputs(Map("roots" -> InputRequest.ListRoots)).map { in =>
+            GetPromptResult(None, List(PromptMessage(Role.User, TextContent(in("roots").noSpaces))))
+          }
+      })
+      .toServer
+    for
+      progress <- Ref.of[IO, List[(RequestId, Double)]](Nil)
+      contextFactory = (reqId: RequestId, progressToken: Option[RequestId]) =>
+        IO.pure(
+          ToolContext[IO](
+            SamplingRequester.unsupported[IO],
+            ElicitationRequester.unsupported[IO],
+            reqId,
+            progressToken,
+            (token, prog, _, _) => progress.update(_ :+ (token, prog)),
+            (_, _, _) => IO.unit,
+            roots = Some(IO.pure(ListRootsResult(List(Root("file:///home")))))
+          )
+        )
+      dispatcher <- Dispatcher.withContext[IO](server, contextFactory)
+      _          <- sendRequest(dispatcher, McpMethod.Initialize, validInitParams)
+      _          <- sendNotification(dispatcher, McpMethod.Initialized)
+      reply      <- sendRequest(
+        dispatcher,
+        McpMethod.PromptsGet,
+        Json.obj(
+          "name"  -> Json.fromString("asking"),
+          "_meta" -> Json.obj("progressToken" -> Json.fromString("p"))
+        )
+      )
+      reported <- progress.get
+    yield
+      assert(reply.toString.contains("file:///home"), reply)
+      assertEquals(reported, List((RequestId.StringId("p"), 1.0)))
+  }
+
   test("tools/call reports no progress to a client that gave no progressToken") {
     for
       captured <- Ref.of[IO, List[(RequestId, Double, Option[Double])]](Nil)

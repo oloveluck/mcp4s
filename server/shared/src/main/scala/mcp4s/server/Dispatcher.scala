@@ -96,9 +96,9 @@ object Dispatcher:
   ): F[Dispatcher[F]] =
     create(server, None, config)
 
-  /** A dispatcher whose tool calls receive a [[ToolContext]] built by `contextFactory` from the
-    * request id and the client's `_meta.progressToken`, if any. `newTaskId` draws the ids of tasks;
-    * whoever knows a task's id can read its result, so transports pass a random source.
+  /** A dispatcher whose tool calls and prompts receive a [[ToolContext]] built by `contextFactory`
+    * from the request id and the client's `_meta.progressToken`, if any. `newTaskId` draws the ids
+    * of tasks; whoever knows a task's id can read its result, so transports pass a random source.
     */
   def withContext[F[_]: Temporal](
       server: Server[F],
@@ -307,7 +307,7 @@ object Dispatcher:
             cachedListJson(McpMethod.PromptsList, prompts)(Json.obj("prompts" -> prompts.asJson))
 
         case McpMethod.PromptsGet =>
-          requireInitialized *> handlePromptsGet(params)
+          requireInitialized *> handlePromptsGet(reqId, params)
 
         case McpMethod.LoggingSetLevel =>
           requireInitialized *> params.hcursor
@@ -406,7 +406,7 @@ object Dispatcher:
       for
         name <- cursor.get[String]("name").orInvalidParams
         args <- cursor.get[Option[Json]]("arguments").map(_.getOrElse(Json.obj())).orInvalidParams
-        progressToken = cursor.downField("_meta").downField("progressToken").as[RequestId].toOption
+        progressToken = progressTokenOf(params)
         taskMeta <- cursor.get[Option[TaskMetadata]]("task").orInvalidParams
         result   <- taskMeta match
           case Some(meta) if tasksEnabled => createTask(reqId, name, args, progressToken, meta)
@@ -416,6 +416,9 @@ object Dispatcher:
             requireTaskSupportSatisfied(name, taskMeta.isDefined) *>
               callTool(reqId, name, args, progressToken).map(_.asJson)
       yield result
+
+    private def progressTokenOf(params: Json): Option[RequestId] =
+      params.hcursor.downField("_meta").get[RequestId]("progressToken").toOption
 
     private def callTool(
         reqId: RequestId,
@@ -434,11 +437,16 @@ object Dispatcher:
         content <- server.readResource(uri)
       yield Json.obj("contents" -> List(content).asJson)
 
-    private def handlePromptsGet(params: Json): F[Json] =
+    private def handlePromptsGet(reqId: RequestId, params: Json): F[Json] =
       for
-        name   <- params.hcursor.get[String]("name").orInvalidParams
-        args   <- params.hcursor.get[Option[Map[String, String]]]("arguments").orInvalidParams
-        result <- server.getPrompt(name, args.getOrElse(Map.empty))
+        name <- params.hcursor.get[String]("name").orInvalidParams
+        args <- params.hcursor.get[Option[Map[String, String]]]("arguments").orInvalidParams
+        arguments = args.getOrElse(Map.empty)
+        result <- contextFactory match
+          case Some(factory) =>
+            factory(reqId, progressTokenOf(params))
+              .flatMap(server.getPromptWithContext(name, arguments, _))
+          case None => server.getPrompt(name, arguments)
       yield result.asJson
 
     // === Tasks (SEP-1686) ===
